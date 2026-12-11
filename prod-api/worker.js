@@ -4151,7 +4151,7 @@ async function callAnthropicClassify(env, userMessage) {
       "anthropic-version": "2023-06-01"
     },
     body: JSON.stringify({
-      model: "claude-sonnet-4-5",
+      model: "claude-sonnet-5-5",
       max_tokens: 2400,
       system: AUTO_ANALYZE_SYSTEM_PROMPT(),
       messages: [{ role: "user", content: userMessage }]
@@ -5721,7 +5721,7 @@ async function callAnthropicStoryEntity(env, title, text, url) {
         "anthropic-version": "2023-06-01"
       },
       body: JSON.stringify({
-        model: "claude-sonnet-4-5",
+        model: "claude-sonnet-5-5",
         max_tokens: 400,
         system: [
           "You extract the outreach target company from a funding or hiring news story.",
@@ -5949,7 +5949,7 @@ var NON_LEGALTECH_BRANDS = {
   linkedin: 1, crunchbase: 1, pitchbook: 1, twitter: 1, docusign: 1, intuit: 1,
   quickbooks: 1, xero: 1, netsuite: 1, segment: 1, amplitude: 1, github: 1,
   gitlab: 1, figma: 1, canva: 1, airtable: 1, monday: 1, asana: 1, jira: 1,
-  zoominfo: 1, clearbit: 1, sendbird: 1, auth0: 1, snowflake: 1,
+  zoominfo: 1, clearbit: 1, sendbird: 1, auth0: 1,
   kalshi: 1, polymarket: 1, draftkings: 1, fanduel: 1, xapien: 1
 };
 
