@@ -153,6 +153,22 @@ function requirePartnerAccess(request, env, cors) {
   return null;
 }
 
+var ANTHROPIC_LIVE_MODEL = "claude-sonnet-5-5";
+var ANTHROPIC_RETIRED_MODELS = {
+  "claude-sonnet-4-5": 1,
+  "claude-sonnet-4-5-20250929": 1,
+  "claude-sonnet-4-20250514": 1,
+  "claude-3-7-sonnet-20250219": 1,
+  "claude-3-5-sonnet-20241022": 1,
+  "claude-3-5-sonnet-latest": 1
+};
+
+function resolveAnthropicLiveModel(requested) {
+  var model = String(requested || "").trim();
+  if (!model || ANTHROPIC_RETIRED_MODELS[model]) return ANTHROPIC_LIVE_MODEL;
+  return model;
+}
+
 async function proxyAnthropic(request, env, cors) {
   if (!env.ANTHROPIC_API_KEY) {
     return jsonResponse({ error: "ANTHROPIC_API_KEY secret not set on worker" }, 500, cors);
@@ -166,6 +182,9 @@ async function proxyAnthropic(request, env, cors) {
   if (!payload || typeof payload !== "object") {
     return jsonResponse({ error: "Request body must be a JSON object" }, 400, cors);
   }
+  // Browser may still send a retired model id from a cached Pages build.
+  // Rewrite that here so Auto-score keeps working without a frontend redeploy.
+  payload.model = resolveAnthropicLiveModel(payload.model);
   // Ignore any key the browser might send. Only the Worker secret is used.
   const upstream = await fetch("https://api.anthropic.com/v1/messages", {
     method: "POST",
@@ -4151,7 +4170,7 @@ async function callAnthropicClassify(env, userMessage) {
       "anthropic-version": "2023-06-01"
     },
     body: JSON.stringify({
-      model: "claude-sonnet-5-5",
+      model: ANTHROPIC_LIVE_MODEL,
       max_tokens: 2400,
       system: AUTO_ANALYZE_SYSTEM_PROMPT(),
       messages: [{ role: "user", content: userMessage }]
@@ -5721,7 +5740,7 @@ async function callAnthropicStoryEntity(env, title, text, url) {
         "anthropic-version": "2023-06-01"
       },
       body: JSON.stringify({
-        model: "claude-sonnet-5-5",
+        model: ANTHROPIC_LIVE_MODEL,
         max_tokens: 400,
         system: [
           "You extract the outreach target company from a funding or hiring news story.",
