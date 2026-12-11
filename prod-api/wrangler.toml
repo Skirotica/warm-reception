@@ -2,11 +2,6 @@ name = "warm-reception-prod-api"
 main = "worker.js"
 compatibility_date = "2026-08-01"
 
-# Paid Workers: raise outbound call budget so Exa ingest + auto-score
-# (Hunter + Exa + Anthropic) do not die with "Too many subrequests".
-[limits]
-subrequests = 50000
-
 # Origin allowlist is friction, not a lock. Step 4: PARTNER_ACCESS_CODE secret.
 # Partners type the code in Live. It is not in the HTML.
 # Hunter is on for private Cloudflare Pages. github.io is still refused on Hunter routes.
