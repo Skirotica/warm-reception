@@ -153,6 +153,22 @@ function requirePartnerAccess(request, env, cors) {
   return null;
 }
 
+var ANTHROPIC_LIVE_MODEL = "claude-sonnet-5-5";
+var ANTHROPIC_RETIRED_MODELS = {
+  "claude-sonnet-4-5": 1,
+  "claude-sonnet-4-5-20250929": 1,
+  "claude-sonnet-4-20250514": 1,
+  "claude-3-7-sonnet-20250219": 1,
+  "claude-3-5-sonnet-20241022": 1,
+  "claude-3-5-sonnet-latest": 1
+};
+
+function resolveAnthropicLiveModel(requested) {
+  var model = String(requested || "").trim();
+  if (!model || ANTHROPIC_RETIRED_MODELS[model]) return ANTHROPIC_LIVE_MODEL;
+  return model;
+}
+
 async function proxyAnthropic(request, env, cors) {
   if (!env.ANTHROPIC_API_KEY) {
     return jsonResponse({ error: "ANTHROPIC_API_KEY secret not set on worker" }, 500, cors);
@@ -166,6 +182,9 @@ async function proxyAnthropic(request, env, cors) {
   if (!payload || typeof payload !== "object") {
     return jsonResponse({ error: "Request body must be a JSON object" }, 400, cors);
   }
+  // Browser may still send a retired model id from a cached Pages build.
+  // Rewrite that here so Auto-score keeps working without a frontend redeploy.
+  payload.model = resolveAnthropicLiveModel(payload.model);
   // Ignore any key the browser might send. Only the Worker secret is used.
   const upstream = await fetch("https://api.anthropic.com/v1/messages", {
     method: "POST",
@@ -3899,37 +3918,16 @@ async function verifyCompanyAdmission(env, companyName, domainHint, title, text,
     };
   }
   var about = { text: vet.about_text || "", url: vet.about_url || "" };
-  var linkedin = await findCompanyLinkedInPage(env, clean);
-  if (!linkedin.url) {
-    return {
-      ok: false,
-      reason: "no_linkedin",
-      company_name: clean,
-      domain: domain,
-      lookup_ran: linkedin.lookup_ran
-    };
-  }
-  var hunter = await hunterRosterForDomain(env, domain);
-  var people = hunterPersonRows(hunter && hunter.emails);
-  if (!people.length) {
-    return {
-      ok: false,
-      reason: "no_hunter_poc",
-      company_name: clean,
-      domain: domain,
-      linkedin_url: linkedin.url,
-      hunter_detail: (hunter && hunter.detail) || "",
-      lookup_ran: true
-    };
-  }
+  // Queue after website + legaltech vet. LinkedIn / Hunter run on partner
+  // Run or Rerun research — requiring them here starved new signals.
   return {
     ok: true,
     reason: "",
     company_name: clean,
     domain: domain,
-    linkedin_url: linkedin.url,
-    people: people.slice(0, 3),
-    hunter_detail: hunter.detail || "",
+    linkedin_url: "",
+    people: [],
+    hunter_detail: "",
     company_kind: "legaltech",
     nature: vet.nature || "",
     about_text: (about && about.text) || "",
@@ -4049,14 +4047,20 @@ function applyAdmissionToEvent(extras, ev, admission) {
   if (!ev || !admission || !admission.ok) return;
   ev.company_name = admission.company_name;
   ev.domain = admission.domain;
-  ev.linkedin_url = admission.linkedin_url;
+  if (admission.linkedin_url) ev.linkedin_url = admission.linkedin_url;
   var note = String(ev.entity_note || "");
   if (note.indexOf("verified_company_kind_legaltech") === -1) {
     note = (note ? note + "; " : "") + "verified_company_kind_legaltech";
   }
-  if (note.indexOf("verified_company_site_linkedin_hunter") === -1) {
-    note = (note ? note + "; " : "") + "verified_company_site_linkedin_hunter";
+  if (note.indexOf("verified_company_site") === -1) {
+    note = (note ? note + "; " : "") + "verified_company_site";
   }
+  // Drop the old fail-closed marker if a prior backfill left it on the card.
+  note = note
+    .replace(/;?\s*verified_company_site_linkedin_hunter/g, "")
+    .replace(/;;+/g, ";")
+    .replace(/^;\s*|;\s*$/g, "")
+    .trim();
   ev.entity_note = note;
   if (admission.about_text && !String(ev.about_text || "").trim()) {
     ev.about_text = admission.about_text;
@@ -4066,7 +4070,7 @@ function applyAdmissionToEvent(extras, ev, admission) {
     if (!p || p.company_id !== ev.company_id) return;
     p.company_name = ev.company_name;
     p.domain = ev.domain;
-    p.linkedin_url = admission.linkedin_url;
+    if (admission.linkedin_url) p.linkedin_url = admission.linkedin_url;
   });
   (extras.statuses || []).forEach(function (s) {
     if (!s) return;
@@ -4075,34 +4079,36 @@ function applyAdmissionToEvent(extras, ev, admission) {
       s.domain = ev.domain;
     }
   });
-  extras.contacts = (extras.contacts || []).filter(function (c) {
-    return !c || c.company_id !== ev.company_id;
-  });
-  extras.employment = (extras.employment || []).filter(function (e) {
-    return !e || e.company_id !== ev.company_id;
-  });
-  (admission.people || []).forEach(function (person, idx) {
-    var contactId =
-      "CT-LX-" +
-      slugifyTokenWorker(ev.company_name).toUpperCase().replace(/-/g, "").slice(0, 10) +
-      "-" +
-      idx;
-    extras.contacts.push({
-      contact_id: contactId,
-      company_id: ev.company_id,
-      first_name: person.first_name || "",
-      last_name: person.last_name || "",
-      title: person.title || "",
-      email: person.email || "",
-      employment_confirmed: "hunter",
-      linkedin_url: person.linkedin || ""
+  if ((admission.people || []).length) {
+    extras.contacts = (extras.contacts || []).filter(function (c) {
+      return !c || c.company_id !== ev.company_id;
     });
-    extras.employment.push({
-      company_id: ev.company_id,
-      contact_id: contactId,
-      works_at_company: true
+    extras.employment = (extras.employment || []).filter(function (e) {
+      return !e || e.company_id !== ev.company_id;
     });
-  });
+    (admission.people || []).forEach(function (person, idx) {
+      var contactId =
+        "CT-LX-" +
+        slugifyTokenWorker(ev.company_name).toUpperCase().replace(/-/g, "").slice(0, 10) +
+        "-" +
+        idx;
+      extras.contacts.push({
+        contact_id: contactId,
+        company_id: ev.company_id,
+        first_name: person.first_name || "",
+        last_name: person.last_name || "",
+        title: person.title || "",
+        email: person.email || "",
+        employment_confirmed: "hunter",
+        linkedin_url: person.linkedin || ""
+      });
+      extras.employment.push({
+        company_id: ev.company_id,
+        contact_id: contactId,
+        works_at_company: true
+      });
+    });
+  }
 }
 
 function admissionFailureIsDefinitive(admission) {
@@ -4110,8 +4116,8 @@ function admissionFailureIsDefinitive(admission) {
   if (admission.reason === "not_a_company" || admission.reason === "not_legaltech" || admission.reason === "no_website") {
     return true;
   }
-  if (admission.reason === "no_linkedin") return !!admission.lookup_ran;
-  if (admission.reason === "no_hunter_poc") return String(admission.hunter_detail || "").indexOf("found_") === 0;
+  // LinkedIn / Hunter are no longer admission blockers; keep old reasons non-definitive
+  // so a leftover card is not deleted if an older Worker wrote them.
   return false;
 }
 
@@ -4164,7 +4170,7 @@ async function callAnthropicClassify(env, userMessage) {
       "anthropic-version": "2023-06-01"
     },
     body: JSON.stringify({
-      model: "claude-sonnet-4-5",
+      model: ANTHROPIC_LIVE_MODEL,
       max_tokens: 2400,
       system: AUTO_ANALYZE_SYSTEM_PROMPT(),
       messages: [{ role: "user", content: userMessage }]
@@ -5734,7 +5740,7 @@ async function callAnthropicStoryEntity(env, title, text, url) {
         "anthropic-version": "2023-06-01"
       },
       body: JSON.stringify({
-        model: "claude-sonnet-4-5",
+        model: ANTHROPIC_LIVE_MODEL,
         max_tokens: 400,
         system: [
           "You extract the outreach target company from a funding or hiring news story.",
@@ -5962,7 +5968,7 @@ var NON_LEGALTECH_BRANDS = {
   linkedin: 1, crunchbase: 1, pitchbook: 1, twitter: 1, docusign: 1, intuit: 1,
   quickbooks: 1, xero: 1, netsuite: 1, segment: 1, amplitude: 1, github: 1,
   gitlab: 1, figma: 1, canva: 1, airtable: 1, monday: 1, asana: 1, jira: 1,
-  zoominfo: 1, clearbit: 1, sendbird: 1, auth0: 1, snowflake: 1,
+  zoominfo: 1, clearbit: 1, sendbird: 1, auth0: 1,
   kalshi: 1, polymarket: 1, draftkings: 1, fanduel: 1, xapien: 1
 };
 
@@ -6508,6 +6514,8 @@ function extractCompaniesFromStory(title, text, url) {
     /\b([A-Za-z][A-Za-z0-9&.-]{1,32}(?:\s+[A-Za-z0-9][A-Za-z0-9&.-]{0,32}){0,2})\s+(?:has\s+|have\s+)?(?:raises|raised|announces|announced|secures|secured|closes|closed|hires|hired|names|named|appoints|appointed|lands|landed|acquires|acquired|unveiled|released)\b/gi,
     /\b([A-Z][A-Za-z0-9&.-]{1,32}(?:\s+[A-Z][A-Za-z0-9&.-]{1,32}){0,2})\s*,\s+(?:a|an|the)\b[^.]{0,140}?\b(?:raises|raised|announces|announced|secures|secured|hires|hired|names|named|appoints|appointed)\b/gi,
     /\b([A-Z][A-Za-z0-9&.-]{1,32}(?:\s+[A-Z][A-Za-z0-9&.-]{1,32}){0,2})\s+\$\s?\d/g,
+    // "Clio Ventures Invests in Litigation Intelligence Startup Litem"
+    /\binvests?\s+in\b[^.!?]{0,80}?\bstartup\s+([A-Za-z][A-Za-z0-9&.-]{1,40})\b/gi,
     /\b(?:joined|joins|joining)\s+([A-Za-z][A-Za-z0-9&.-]{2,40})\s+as\b/gi,
     /\bchez\s+([A-Za-z][A-Za-z0-9&.-]{2,40})\b/gi,
     /\b(?:CRO|CEO|CFO|COO|VP Sales|Head of Sales|Chief Revenue Officer)\s+(?:of|at)\s+([A-Za-z][A-Za-z0-9&.-]{2,40})\b/gi
@@ -6549,6 +6557,7 @@ function extractCompanyFromExa(title, text, url) {
     // "We're Backing Crosby…" / VC post about a portfolio company
     /\b(?:we(?:'re| are)?\s+)?(?:backing|backs|backed)\s+([A-Z][A-Za-z0-9&.-]{1,40})\b/i,
     /\b(?:leading|co-leading|coleading)\s+([A-Z][A-Za-z0-9&.-]{1,40})(?:['’]s)?\s+(?:\$|Series|seed|growth|funding)/i,
+    /\binvest(?:ing|ed|s)?\s+in\b[^.!?]{0,80}?\bstartup\s+([A-Z][A-Za-z0-9&.-]{1,40})\b/i,
     /\binvest(?:ing|ed|s)?\s+in\s+([A-Z][A-Za-z0-9&.-]{1,40})\b/i,
     /\bportfolio\s+compan(?:y|ies)\s+([A-Z][A-Za-z0-9&.-]{1,40})\b/i,
     // "The deal pushes Xapien's total equity funding past $73 million"
@@ -6958,7 +6967,7 @@ async function runExaIngest(env, source) {
     var contactId = "CT-LX-" + slug + "-" + stamp;
     var eventType = ownSignal.kind;
     var summary = summaryFromOwnSignal(gatedName, ownSignal);
-    var note = "live_exa_refresh; legaltech_web_vetted; verified_company_kind_legaltech; verified_company_site_linkedin_hunter";
+    var note = "live_exa_refresh; legaltech_web_vetted; verified_company_kind_legaltech; verified_company_site";
     var ev = {
       case_id: caseId,
       company_id: companyId,
@@ -6976,7 +6985,7 @@ async function runExaIngest(env, source) {
       vc_pe_backed: "yes",
       ta_headcount: null,
       entity_note: note,
-      linkedin_url: admission.linkedin_url,
+      linkedin_url: admission.linkedin_url || "",
       live_exa: true,
       added_at: now.toISOString(),
       unseen: true
@@ -6997,32 +7006,47 @@ async function runExaIngest(env, source) {
         vc_pe_backed: "yes",
         ta_headcount: null,
         status: "no_prior_contact",
-        notes: "The company website was read and it sells legal software. LinkedIn company page and a Hunter contact were confirmed before this company was queued",
-        linkedin_url: admission.linkedin_url
+        notes:
+          "The company website was read and it sells legal software. Hunter and LinkedIn contacts are filled on Run or Rerun research.",
+        linkedin_url: admission.linkedin_url || ""
       },
       "company_id"
     );
-    (admission.people || []).forEach(function (person, idx) {
-      var pocId = contactId + "-" + idx;
-      extras.contacts.push({
-        contact_id: pocId,
-        company_id: companyId,
-        first_name: person.first_name || "",
-        last_name: person.last_name || "",
-        title: person.title || "",
-        email: person.email || "",
-        employment_confirmed: "hunter",
-        linkedin_url: person.linkedin || ""
+    if ((admission.people || []).length) {
+      (admission.people || []).forEach(function (person, idx) {
+        var pocId = contactId + "-" + idx;
+        extras.contacts.push({
+          contact_id: pocId,
+          company_id: companyId,
+          first_name: person.first_name || "",
+          last_name: person.last_name || "",
+          title: person.title || "",
+          email: person.email || "",
+          employment_confirmed: "hunter",
+          linkedin_url: person.linkedin || ""
+        });
+        extras.employment.push({ company_id: companyId, contact_id: pocId, works_at_company: true });
       });
-      extras.employment.push({ company_id: companyId, contact_id: pocId, works_at_company: true });
-    });
+    } else {
+      extras.contacts.push({
+        contact_id: contactId,
+        company_id: companyId,
+        first_name: "",
+        last_name: "",
+        title: "",
+        email: "",
+        employment_confirmed: "no",
+        linkedin_url: ""
+      });
+      extras.employment.push({ company_id: companyId, contact_id: contactId, works_at_company: false });
+    }
     extras.statuses.push({
       company_name: gatedName,
       domain: domain,
       status: "no_prior_contact",
       last_interaction_date: "",
       partner_id: "partner_c",
-      notes: "Scheduled Exa ingest; company kind, website, LinkedIn page, and Hunter contact confirmed"
+      notes: "Scheduled Exa ingest; legaltech and website confirmed; contacts via Run or Rerun"
     });
     newCaseIds.push(caseId);
     added += 1;
@@ -8485,7 +8509,7 @@ export default {
           store: env.DB ? "d1" : "missing",
           auto_analyze: "offline-on-ingest+cron+/v1/auto-analyze-only",
           exa_ingest: "cron 9am+8pm GMT-4",
-          story_extract: "company-facts-on-add",
+          story_extract: "legaltech-site-then-queue",
           sequence_dispatch: "hourly :15 + after ingest; dry-run until Graph+unlock",
           graph_mail: graphSecretsReady(env) ? "configured" : "missing",
           live_send_unlock: liveSendUnlocked(env) ? "true" : "false",

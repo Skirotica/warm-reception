@@ -57,3 +57,5 @@ npx wrangler secret put LIVE_SEND_UNLOCK
 ## Queue behavior
 
 Unconfirmed No-go rows stay in the store until a partner confirms No-go. A news publisher page that is not a company can still be removed. Confirmed archives stay archived.
+
+Scheduled Exa ingest admits a company after it looks like legaltech and has a real website. LinkedIn and Hunter contacts are filled later on partner **Run** or **Rerun research**, not as a bar to entering the queue.
