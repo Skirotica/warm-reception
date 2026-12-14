@@ -5190,7 +5190,7 @@ body.is-geetm-managed .queue-expand .run-actions { display: none !important; }
             }
           }
           if (String(row.case_id || "").indexOf("CE-LX-") === 0) {
-            if (mustRetainUnconfirmedNogoLocal(STORE_RESULTS[row.case_id], null, row.case_id)) {
+            if (mustRetainQueueCaseLocal(STORE_RESULTS[row.case_id], null, row.case_id)) {
               return true;
             }
             var ageCheck = assessExaEventFreshness(row.event_date);
@@ -6411,6 +6411,23 @@ body.is-geetm-managed .queue-expand .run-actions { display: none !important; }
       return fieldsLookLikeNogoDecisionEarly(rec.lastFields);
     }
 
+    /** Keep In Talks / Stopped / approved Go work on the queue after news ages out. */
+    function mustRetainPartnerOwnedCaseLocal(rec) {
+      if (!rec || rec.clear === true || rec.archived || rec.confirmed_nogo) return false;
+      if (String(rec.humanOutcome || "") === "Archived") return false;
+      if (!hasGoDecision(rec.lastFields)) return false;
+      var stop = rec.sequenceStop;
+      if (stop && (stop.kind === "in_conversation" || stop.kind === "stopped")) return true;
+      var outcome = normalizeOutcomeAction(rec.humanOutcome);
+      if (outcome === "In Talks" || outcome === "Stopped" || outcome === "Approve") return true;
+      if (rec.humanComplete && rec.authorized_at) return true;
+      return false;
+    }
+
+    function mustRetainQueueCaseLocal(rec, extras, caseId) {
+      return mustRetainUnconfirmedNogoLocal(rec, extras, caseId) || mustRetainPartnerOwnedCaseLocal(rec);
+    }
+
     function restoreUnconfirmedNogosClient(extras) {
       extras = extras || loadLiveExtras();
       if (!extras.archived_cases) extras.archived_cases = {};
@@ -6492,6 +6509,69 @@ body.is-geetm-managed .queue-expand .run-actions { display: none !important; }
       return { changed: changed, restored: restored };
     }
 
+    function restorePartnerOwnedCasesClient(extras) {
+      extras = extras || loadLiveExtras();
+      var changed = false;
+      var restored = [];
+      var byCase = {};
+      var domainOwned = {};
+      (extras.events || []).forEach(function (ev) {
+        if (!ev || !ev.case_id) return;
+        byCase[ev.case_id] = ev;
+        var host = companyDomainLabel(ev.domain);
+        if (host) domainOwned[host] = true;
+      });
+      Object.keys(STORE_RESULTS || {}).forEach(function (caseId) {
+        var rec = STORE_RESULTS[caseId];
+        if (!mustRetainPartnerOwnedCaseLocal(rec)) return;
+        if (byCase[caseId]) return;
+        if (isPartnerConfirmedNogoArchiveLocal(rec, extras, caseId)) return;
+        var fields = rec.lastFields || {};
+        var domain = companyDomainLabel(fields.domain) || "";
+        if (domain && domainOwned[domain]) return;
+        var companyName = String(fields.company_name || "").trim() || "Unknown company";
+        var companyId = "CO-RESTORE-" + String(caseId).replace(/[^A-Za-z0-9_-]/g, "").slice(0, 40);
+        var outcome = normalizeOutcomeAction(rec.humanOutcome) || "In Talks";
+        var ev = {
+          case_id: caseId,
+          company_id: companyId,
+          company_name: companyName,
+          domain: domain,
+          event_type: String(fields.trigger_event || "funding_round"),
+          event_summary: String(fields.why || fields.reason_or_ambiguity || "").slice(0, 280),
+          event_headline: companyName + " (restored " + outcome + ")",
+          event_date: String(fields.event_date || "").slice(0, 10) || new Date().toISOString().slice(0, 10),
+          source_url: String(fields.event_source_url || ""),
+          source_urls: String(fields.event_source_url || "") ? [String(fields.event_source_url)] : [],
+          sector: String(fields.sector || ""),
+          live_exa: true,
+          entity_note: "restored_partner_owned:" + String(outcome).toLowerCase().replace(/\s+/g, "_")
+        };
+        extras.events = extras.events || [];
+        extras.events.push(ev);
+        extras.profiles = extras.profiles || [];
+        extras.profiles.push({
+          company_id: companyId,
+          company_name: companyName,
+          domain: domain,
+          sector: String(fields.sector || ""),
+          notes: "restored_partner_owned"
+        });
+        byCase[caseId] = ev;
+        if (domain) domainOwned[domain] = true;
+        changed = true;
+        restored.push(caseId);
+      });
+      if (changed) {
+        saveLiveExtras(extras);
+        if (storeEnabled()) {
+          storePutBlob("extras", extras).catch(function () { /* ignore */ });
+          flushStoreResults().catch(function () { /* ignore */ });
+        }
+      }
+      return { changed: changed, restored: restored };
+    }
+
     function scrubPublisherMisattributions(extras) {
       extras = extras || loadLiveExtras();
       var changed = false;
@@ -6514,6 +6594,7 @@ body.is-geetm-managed .queue-expand .run-actions { display: none !important; }
         if (!caseId) return;
         if (resultIsPartnerRerunProtected(caseId)) return;
         if (!STORE_RESULTS[caseId]) return;
+        if (mustRetainPartnerOwnedCaseLocal(STORE_RESULTS[caseId])) return;
         if (
           mustRetainUnconfirmedNogoLocal(STORE_RESULTS[caseId], extras, caseId) &&
           !resultIsPublisherHuskLocal(STORE_RESULTS[caseId])
@@ -6782,6 +6863,8 @@ body.is-geetm-managed .queue-expand .run-actions { display: none !important; }
 
       var restoredPass = restoreUnconfirmedNogosClient(extras);
       if (restoredPass && restoredPass.changed) changed = true;
+      var restoredOwnedPass = restorePartnerOwnedCasesClient(extras);
+      if (restoredOwnedPass && restoredOwnedPass.changed) changed = true;
 
       if (changed) {
         saveLiveExtras(extras);
@@ -7390,7 +7473,7 @@ body.is-geetm-managed .queue-expand .run-actions { display: none !important; }
       (extras.events || []).forEach(function (ev) {
         if (!ev) return;
         if (String(ev.case_id || "").indexOf("CE-LX-") !== 0) return;
-        if (mustRetainUnconfirmedNogoLocal(STORE_RESULTS[ev.case_id], extras, ev.case_id)) return;
+        if (mustRetainQueueCaseLocal(STORE_RESULTS[ev.case_id], extras, ev.case_id)) return;
         var check = assessExaEventFreshness(ev.event_date);
         if (check.ok) return;
         doomed.push(ev);
@@ -18507,6 +18590,8 @@ body.is-geetm-managed .queue-expand .run-actions { display: none !important; }
         scrubPublisherMisattributions(extrasNow);
         extrasNow = loadLiveExtras();
         restoreUnconfirmedNogosClient(extrasNow);
+        extrasNow = loadLiveExtras();
+        restorePartnerOwnedCasesClient(extrasNow);
         extrasNow = loadLiveExtras();
         applyLiveExtrasToWorld(extrasNow);
         saveLiveExtras(extrasNow);
