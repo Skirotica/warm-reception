@@ -320,6 +320,8 @@ A fresh session forgets API URL and partner code. After Access login:
 
 On private Live (`blackgavel.geetm.ai` or `warm-reception-live.pages.dev`), open any Review Queue card that already has a decision (Ambiguous, Pending Review, Go, or No-go). Under **Human review**, click **Rerun research**. That clears Hunter contacts pulled for the wrong website, re-checks the company domain, runs Hunter Domain Search again on the correct site, re-scores the case, and **writes the new result to the durable Live store** (survives refresh; status shows Saved). When the case qualifies (real company domain + persona-fit POC email + no hard disqualifier), Rerun **promotes to Go waiting approval** automatically. It does not Approve or send. Use this when Hunter returned the wrong company (for example monday.com people on a Chamelio card). If a leftover news-publisher husk still shows after a hard refresh, open it and click **Confirm No-Go** to archive it off the queue.
 
+**In Talks stays visible.** Partner-owned Go work (In Talks, Stopped, or approved sequence still in flight) is not age-purged off the Review Queue when the original news is older than 45 days. A later news pass that opens a duplicate card for the same company should not erase that history.
+
 **Persona-only POCs:** Approve packages keep Email Template personas only (CEO/COO/CRO/Founder, Head of Talent/HR, TA/Recruiter, finance/legal Hiring Manager, New Hire). IC/tech titles (QA, Product Management, Software Engineering, IT/IS, DevOps, Data Scientist) are dropped on load and on Rerun research.
 
 ## What not to paste on Live

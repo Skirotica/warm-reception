@@ -315,8 +315,8 @@ function purgeStaleLiveExaExtras(extras, now, results) {
     if (!isLiveExaQueueEvent(ev)) return;
     // Keep embedded pilot seeds (CE-L01…) if they somehow appear; only purge refresh extras.
     if (String(ev.case_id || "").indexOf("CE-LX-") !== 0) return;
-    // Never purge an unconfirmed No-go — partner must Confirm No-Go first.
-    if (mustRetainUnconfirmedNogo(results[ev.case_id], extras, ev.case_id)) return;
+    // Never purge unconfirmed No-go or partner-owned Go / In Talks / Stopped work.
+    if (mustRetainQueueCase(results[ev.case_id], extras, ev.case_id)) return;
     var check = assessExaEventFreshness(ev.event_date, now);
     if (check.ok) return;
     doomed.push(ev);
@@ -1389,6 +1389,73 @@ function restoreUnconfirmedNogosToQueue(extras, results) {
   return { changed: changed, restored: restored, results: results, extras: extras };
 }
 
+/**
+ * Restore partner-owned Go / In Talks / Stopped cards whose events were age-purged.
+ * Prefer one card per company domain so duplicates do not flood the queue.
+ */
+function restorePartnerOwnedCasesToQueue(extras, results) {
+  results = results || {};
+  extras = extras || {};
+  extras.events = extras.events || [];
+  extras.profiles = extras.profiles || [];
+  var changed = false;
+  var restored = [];
+  var byCase = {};
+  var domainOwned = {};
+  extras.events.forEach(function (ev) {
+    if (!ev || !ev.case_id) return;
+    byCase[ev.case_id] = ev;
+    var host = normalizeHost(ev.domain);
+    if (host) domainOwned[host] = true;
+  });
+
+  Object.keys(results).forEach(function (caseId) {
+    var rec = results[caseId];
+    if (!mustRetainPartnerOwnedCase(rec)) return;
+    if (byCase[caseId]) return;
+    if (isPartnerConfirmedNogoArchive(rec, extras, caseId)) return;
+    var fields = rec.lastFields || {};
+    var domain = normalizeHost(fields.domain) || "";
+    if (domain && domainOwned[domain]) return;
+    var companyName = String(fields.company_name || "").trim() || "Unknown company";
+    var companyId = "CO-RESTORE-" + String(caseId).replace(/[^A-Za-z0-9_-]/g, "").slice(0, 40);
+    var outcome = String(rec.humanOutcome || "").trim() || "In Talks";
+    var ev = {
+      case_id: caseId,
+      company_id: companyId,
+      company_name: companyName,
+      domain: domain,
+      event_type: String(fields.trigger_event || "funding_round"),
+      event_summary: String(fields.why || fields.reason_or_ambiguity || "").slice(0, 280),
+      event_headline: companyName + " (restored " + outcome + ")",
+      event_date: String(fields.event_date || "").slice(0, 10) || new Date().toISOString().slice(0, 10),
+      source_url: String(fields.event_source_url || ""),
+      source_urls: String(fields.event_source_url || "") ? [String(fields.event_source_url)] : [],
+      sector: String(fields.sector || ""),
+      employee_count: fields.employee_count || null,
+      revenue_estimate_mm: null,
+      vc_pe_backed: String(fields.vc_pe_backed || ""),
+      ta_headcount: fields.ta_headcount || null,
+      live_exa: true,
+      entity_note: "restored_partner_owned:" + outcome.toLowerCase().replace(/\s+/g, "_")
+    };
+    extras.events.push(ev);
+    byCase[caseId] = ev;
+    if (domain) domainOwned[domain] = true;
+    extras.profiles.push({
+      company_id: companyId,
+      company_name: companyName,
+      domain: domain,
+      sector: String(fields.sector || ""),
+      notes: "restored_partner_owned"
+    });
+    changed = true;
+    restored.push(caseId);
+  });
+
+  return { changed: changed, restored: restored, results: results, extras: extras };
+}
+
 async function runEntityRepairPass(env) {
   var extras = (await kvGet(env, "extras")) || {
     events: [],
@@ -1404,11 +1471,22 @@ async function runEntityRepairPass(env) {
   results = repaired.results || results;
   var restored = restoreUnconfirmedNogosToQueue(extras, results);
   results = restored.results || results;
+  var restoredOwned = restorePartnerOwnedCasesToQueue(extras, results);
+  results = restoredOwned.results || results;
   var lexroom = await enrichAndPromoteLexroom(env, extras, results);
   var magnar = await rescoreMagnarAfterNewsMerge(env, extras, results);
   var exameAttached = ensureMagnarExameSource(extras);
   var icpFacts = backfillStoredGoIcpFacts(extras, results);
-  if (scrubbed.changed || repaired.changed || restored.changed || lexroom.changed || magnar.changed || exameAttached || icpFacts.changed) {
+  if (
+    scrubbed.changed ||
+    repaired.changed ||
+    restored.changed ||
+    restoredOwned.changed ||
+    lexroom.changed ||
+    magnar.changed ||
+    exameAttached ||
+    icpFacts.changed
+  ) {
     await kvPut(env, "extras", extras);
     await kvPut(env, "results", results);
   }
@@ -1417,7 +1495,17 @@ async function runEntityRepairPass(env) {
     scrub_nogo: (scrubbed.nogo || []).length,
     repair_actions: (repaired.actions || []).concat(lexroom.actions || []).concat(magnar.actions || []).concat(icpFacts.actions || []),
     restored_nogo: restored.restored || [],
-    changed: !!(scrubbed.changed || repaired.changed || restored.changed || lexroom.changed || magnar.changed || exameAttached || icpFacts.changed),
+    restored_partner_owned: restoredOwned.restored || [],
+    changed: !!(
+      scrubbed.changed ||
+      repaired.changed ||
+      restored.changed ||
+      restoredOwned.changed ||
+      lexroom.changed ||
+      magnar.changed ||
+      exameAttached ||
+      icpFacts.changed
+    ),
     lexroom: lexroom,
     magnar: magnar,
     exame_source_attached: exameAttached
@@ -2369,6 +2457,33 @@ function isUnconfirmedNogoResult(rec, extras, caseId) {
  */
 function mustRetainUnconfirmedNogo(rec, extras, caseId) {
   return isUnconfirmedNogoResult(rec, extras, caseId);
+}
+
+/**
+ * Partner-owned Go work must stay on the queue even after the news ages out.
+ * Covers In Talks, Stopped, and approved / authorized sequences still in flight.
+ */
+function mustRetainPartnerOwnedCase(rec) {
+  if (!rec || rec.clear === true || rec.archived || rec.confirmed_nogo) return false;
+  if (String(rec.humanOutcome || "") === "Archived") return false;
+  var fields = rec.lastFields;
+  if (!fields) return false;
+  var decision = String(fields.decision || "").toLowerCase();
+  if (decision.indexOf("go") === -1 || decision.indexOf("no-go") !== -1 || decision.indexOf("nogo") !== -1) {
+    return false;
+  }
+  var stop = rec.sequenceStop;
+  if (stop && (stop.kind === "in_conversation" || stop.kind === "stopped")) return true;
+  var outcome = String(rec.humanOutcome || "").trim();
+  if (outcome === "In Talks" || outcome === "In conversation" || outcome === "Stopped" || outcome === "Approve") {
+    return true;
+  }
+  if (rec.humanComplete && rec.authorized_at) return true;
+  return false;
+}
+
+function mustRetainQueueCase(rec, extras, caseId) {
+  return mustRetainUnconfirmedNogo(rec, extras, caseId) || mustRetainPartnerOwnedCase(rec);
 }
 
 /** Merge results blobs so a partial client PUT never wipes classified cases. */
