@@ -6894,28 +6894,18 @@ async function runExaIngest(env, source) {
       });
       return;
     }
-    var admission = await verifyCompanyAdmission(
-      env,
-      gatedName,
-      ident.domain || checked.domain || "",
-      r.title,
-      r.text
-    );
-    if (!admission.ok) {
-      skipped += 1;
-      skipReasons.push({
-        title: String(r.title || "").slice(0, 80),
-        url: url,
-        publishedDate: String(r.publishedDate || ""),
-        reason: admission.reason || "not_verified",
-        company_name: admission.company_name || gatedName
-      });
-      return;
+    // Cheap domain hint only — no Exa yet. Attach / cap / signal gates first
+    // so already-queued companies do not burn admission credits every ingest.
+    var domainHint = normalizeHost(ident.domain || checked.domain || "");
+    if (!domainHint || !domainBelongsToCompany(gatedName, domainHint)) {
+      var beside = domainBesideCompanyName(gatedName, String(r.title || "") + "\n" + String(r.text || ""));
+      if (beside && domainBelongsToCompany(gatedName, beside)) domainHint = beside;
     }
-    gatedName = admission.company_name;
-    var domain = admission.domain;
-    var domainUnconfirmed = false;
-    var existing = findQueuedEvent(extras, gatedName, domain, url, sharedStory);
+    if (!domainHint) {
+      var knownHint = knownSubjectDomainWorker(gatedName);
+      if (knownHint && domainBelongsToCompany(gatedName, knownHint)) domainHint = knownHint;
+    }
+    var existing = findQueuedEvent(extras, gatedName, domainHint, url, sharedStory);
     if (existing) {
       var existingFresh = assessExaEventFreshness(existing.event_date, now);
       if (!existingFresh.ok && String(existing.case_id || "").indexOf("CE-LX-") === 0) {
@@ -6958,6 +6948,34 @@ async function runExaIngest(env, source) {
         reason: "no_own_recent_event",
         company_name: gatedName
       });
+      return;
+    }
+    var admission = await verifyCompanyAdmission(
+      env,
+      gatedName,
+      domainHint || ident.domain || checked.domain || "",
+      r.title,
+      r.text
+    );
+    if (!admission.ok) {
+      skipped += 1;
+      skipReasons.push({
+        title: String(r.title || "").slice(0, 80),
+        url: url,
+        publishedDate: String(r.publishedDate || ""),
+        reason: admission.reason || "not_verified",
+        company_name: admission.company_name || gatedName
+      });
+      return;
+    }
+    gatedName = admission.company_name;
+    var domain = admission.domain;
+    var domainUnconfirmed = false;
+    // Re-check after admission domain resolves — may match a queued row the hint missed.
+    existing = findQueuedEvent(extras, gatedName, domain, url, sharedStory);
+    if (existing) {
+      attachStoryToEvent(existing, r);
+      attached += 1;
       return;
     }
     var slug = slugifyTokenWorker(gatedName).toUpperCase().replace(/-/g, "").slice(0, 10) || "X";
@@ -8454,6 +8472,7 @@ export default {
   async scheduled(event, env, ctx) {
     var cron = String((event && event.cron) || "");
     // Existing Exa ingest windows (9am / 8pm Eastern as UTC).
+    // runExaIngest already drains auto-analyze — do not start a second drain here.
     if (cron === "0 13 * * *" || cron === "0 0 * * *" || !cron) {
       ctx.waitUntil(
         runExaIngest(env, "cron").catch(function (e) {
@@ -8461,8 +8480,8 @@ export default {
         })
       );
     }
-    // Hourly check: confirm each company is legaltech before it can be scored or shown.
-    if (cron === "15 * * * *" || cron === "0 13 * * *" || cron === "0 0 * * *" || !cron) {
+    // Hourly backlog scoring only (:15). Ingest windows score inside runExaIngest.
+    if (cron === "15 * * * *") {
       ctx.waitUntil(
         drainPendingAutoAnalyze(env, { limit: 4, maxRounds: 1 }).catch(function (e) {
           console.log("legaltech_vet_cron_failed", String((e && e.message) || e));
