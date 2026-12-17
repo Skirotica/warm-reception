@@ -5084,23 +5084,37 @@ function parseJudgeLabeledOutput(raw) {
     draft_ok: "unclear",
     reason: "Judge output did not match format."
   };
+  var found = false;
   String(raw || "")
     .split(/\r?\n/)
     .forEach(function (line) {
-      var m = line.match(/^\s*([^:]+)\s*:\s*(.*)$/);
+      var cleaned = String(line || "")
+        .replace(/^\s*[-*]\s*/, "")
+        .replace(/[`*_]/g, "")
+        .trim();
+      var m = cleaned.match(/^([a-zA-Z][a-zA-Z0-9_\s]+)\s*:\s*(.*)$/);
       if (!m) return;
       var key = m[1].trim().toLowerCase().replace(/\s+/g, "_");
       var val = m[2].trim();
       if (key === "verdict") {
+        found = true;
         var v = val.toLowerCase();
         if (v.indexOf("looks") !== -1 || v.indexOf("right") !== -1) out.verdict = "looks right";
         else out.verdict = "needs attention";
-      } else if (key === "decision_ok") out.decision_ok = /^(yes|no|unclear)$/i.test(val) ? val.toLowerCase() : "unclear";
-      else if (key === "legaltech_ok") out.legaltech_ok = /^(yes|no|unclear)$/i.test(val) ? val.toLowerCase() : "unclear";
-      else if (key === "why_faithful") out.why_faithful = /^(yes|no|unclear)$/i.test(val) ? val.toLowerCase() : "unclear";
-      else if (key === "draft_ok") out.draft_ok = /^(yes|no|n\/a|na|unclear)$/i.test(val) ? val.toLowerCase().replace(/^na$/, "n/a") : "unclear";
-      else if (key === "reason") out.reason = val || out.reason;
+      } else if (key === "decision_ok") out.decision_ok = /^(yes|no|unclear)\b/i.test(val) ? val.toLowerCase().split(/\s+/)[0] : "unclear";
+      else if (key === "legaltech_ok") out.legaltech_ok = /^(yes|no|unclear)\b/i.test(val) ? val.toLowerCase().split(/\s+/)[0] : "unclear";
+      else if (key === "why_faithful") out.why_faithful = /^(yes|no|unclear)\b/i.test(val) ? val.toLowerCase().split(/\s+/)[0] : "unclear";
+      else if (key === "draft_ok") {
+        var d = val.toLowerCase();
+        if (/^n\/?a\b/.test(d)) out.draft_ok = "n/a";
+        else if (/^(yes|no|unclear)\b/.test(d)) out.draft_ok = d.split(/\s+/)[0];
+        else out.draft_ok = "unclear";
+      } else if (key === "reason") out.reason = val || out.reason;
     });
+  if (!found && /looks right/i.test(String(raw || ""))) {
+    out.verdict = "looks right";
+    out.reason = String(raw || "").replace(/\s+/g, " ").trim().slice(0, 240);
+  }
   return out;
 }
 
@@ -5212,7 +5226,9 @@ async function judgeOneScoredCase(env, row) {
     },
     body: JSON.stringify({
       model: ANTHROPIC_LIVE_MODEL,
-      max_tokens: 400,
+      // Sonnet 5.5 adaptive thinking can consume the budget; keep headroom for labeled text.
+      max_tokens: 1600,
+      output_config: { effort: "low" },
       system: LLM_JUDGE_SYSTEM_PROMPT(),
       messages: [{ role: "user", content: userMessage }]
     })
@@ -5230,6 +5246,8 @@ async function judgeOneScoredCase(env, row) {
   if (data && data.content && data.content.length) {
     content = data.content
       .map(function (part) {
+        // Sonnet 5.5 may return thinking blocks; only score the text parts.
+        if (part && part.type && part.type !== "text") return "";
         return part.text || "";
       })
       .join("\n");
