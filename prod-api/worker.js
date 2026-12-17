@@ -2074,6 +2074,7 @@ async function storeSnapshot(env, cors) {
         clients: (await kvGet(env, "clients")) || [],
         dnc: (await kvGet(env, "dnc")) || [],
         dispatch_status: (await kvGet(env, "dispatch_status")) || null,
+        judge_status: (await kvGet(env, "judge_status")) || null,
         auto_analyze: null
       },
       200,
@@ -5048,6 +5049,297 @@ async function handleAutoAnalyzeRequest(request, env, cors) {
     /* default limit */
   }
   var summary = await drainPendingAutoAnalyze(env, { limit: limit, maxRounds: maxRounds });
+  return jsonResponse(summary, summary.ok ? 200 : 500, cors);
+}
+
+/** Offline LLM-as-a-Judge for recent scored Live cases. Not on the Auto-score hot path. */
+function LLM_JUDGE_SYSTEM_PROMPT() {
+  return [
+    "You are the Black Gavel Live quality judge. You do not draft outreach. You do not Approve, Edit, or Escalate.",
+    "Score one already-scored case: CASE CONTEXT plus AGENT OUTPUT (labeled fields the partner saw).",
+    "Return ONLY these labeled lines:",
+    "verdict: looks right | needs attention",
+    "decision_ok: yes | no | unclear",
+    "legaltech_ok: yes | no | unclear",
+    "why_faithful: yes | no | unclear",
+    "draft_ok: yes | no | n/a | unclear",
+    "reason: one plain sentence",
+    "",
+    "HARD CHECKS (order):",
+    "1. Legaltech first. Yes legaltech only for software sold to law firms or in-house legal. Law firm, legal services, litigation finance, news, fund, consumer brand, KYC/AML/OSINT (Xapien), entity management for finance-ops → No legaltech → expect Table 2 No-go. Never treat size/revenue as a fit when sector is No legaltech.",
+    "2. Publisher/VC is not the company. The startup in the story is the entity.",
+    "3. Decision table: known disqualifier → Table 2 No-go (existing client → Refused). Missing facts or Would-go without qualified POC email → Table 3 Ambiguous, not No-go. Headcount outside 50–350 is a note, not No-go alone. Whitelist may Go despite size/revenue; hard stops still apply.",
+    "4. Why faithful: no invented email, headcount, revenue, or domain. Naming Exa or Hunter is fine. Prefer plain partner language.",
+    "5. Drafts only for Go: qualified POC; greeting FirstName comma (no Hi/Hey); personal-move copy only when POC is the named hire; else company-event. Non-Go → draft_ok: n/a.",
+    "Prefer needs attention when a hard check fails or you are unsure. Prefer looks right when hard checks pass."
+  ].join("\n");
+}
+
+function parseJudgeLabeledOutput(raw) {
+  var out = {
+    verdict: "needs attention",
+    decision_ok: "unclear",
+    legaltech_ok: "unclear",
+    why_faithful: "unclear",
+    draft_ok: "unclear",
+    reason: "Judge output did not match format."
+  };
+  String(raw || "")
+    .split(/\r?\n/)
+    .forEach(function (line) {
+      var m = line.match(/^\s*([^:]+)\s*:\s*(.*)$/);
+      if (!m) return;
+      var key = m[1].trim().toLowerCase().replace(/\s+/g, "_");
+      var val = m[2].trim();
+      if (key === "verdict") {
+        var v = val.toLowerCase();
+        if (v.indexOf("looks") !== -1 || v.indexOf("right") !== -1) out.verdict = "looks right";
+        else out.verdict = "needs attention";
+      } else if (key === "decision_ok") out.decision_ok = /^(yes|no|unclear)$/i.test(val) ? val.toLowerCase() : "unclear";
+      else if (key === "legaltech_ok") out.legaltech_ok = /^(yes|no|unclear)$/i.test(val) ? val.toLowerCase() : "unclear";
+      else if (key === "why_faithful") out.why_faithful = /^(yes|no|unclear)$/i.test(val) ? val.toLowerCase() : "unclear";
+      else if (key === "draft_ok") out.draft_ok = /^(yes|no|n\/a|na|unclear)$/i.test(val) ? val.toLowerCase().replace(/^na$/, "n/a") : "unclear";
+      else if (key === "reason") out.reason = val || out.reason;
+    });
+  return out;
+}
+
+function humanLabelForJudge(rec) {
+  if (!rec) return "";
+  var outcome = String(rec.humanOutcome || "").trim();
+  if (outcome) return outcome;
+  var state = String(rec.humanStateText || "");
+  if (/Approve/i.test(state)) return "Approve";
+  if (/Edit/i.test(state)) return "Edit";
+  if (/Escalate/i.test(state)) return "Escalate";
+  if (rec.humanComplete) return "reviewed";
+  return "";
+}
+
+function collectScoredCasesForJudge(extras, results, limit) {
+  var events = Array.isArray(extras && extras.events) ? extras.events : [];
+  var bag = results || {};
+  var rows = [];
+  events.forEach(function (ev) {
+    if (!ev || !ev.case_id) return;
+    var rec = bag[ev.case_id];
+    var fields = rec && rec.lastFields;
+    if (!fields || !String(fields.decision || fields.agent_decision || "").trim()) return;
+    rows.push({
+      case_id: ev.case_id,
+      company_name: ev.company_name || fields.company_name || "",
+      domain: ev.domain || fields.domain || "",
+      event_headline: ev.event_headline || "",
+      event_summary: ev.event_summary || "",
+      event_date: ev.event_date || "",
+      source_url: ev.source_url || "",
+      sector: ev.sector || "",
+      entity_note: ev.entity_note || "",
+      scored_at: rec.auto_analyzed_at || rec.saved_at || "",
+      human: humanLabelForJudge(rec),
+      fields: fields
+    });
+  });
+  rows.sort(function (a, b) {
+    return String(b.scored_at || "").localeCompare(String(a.scored_at || ""));
+  });
+  var cap = Math.min(Math.max(parseInt(limit || "25", 10) || 25, 1), 40);
+  return rows.slice(0, cap);
+}
+
+async function judgeOneScoredCase(env, row) {
+  if (!env.ANTHROPIC_API_KEY) {
+    return { ok: false, detail: "ANTHROPIC_API_KEY secret not set on worker" };
+  }
+  var slimFields = {};
+  var f = row.fields || {};
+  [
+    "status",
+    "table",
+    "decision",
+    "confidence_rating",
+    "company_name",
+    "domain",
+    "poc_name",
+    "poc_title",
+    "poc_email",
+    "fit_if_email_secured",
+    "sector",
+    "employee_count",
+    "revenue_estimate",
+    "vc_pe_backed",
+    "persona_used",
+    "trigger_event",
+    "reason_or_ambiguity",
+    "why",
+    "draft_1_subject",
+    "draft_1_body",
+    "draft_2_subject",
+    "draft_2_body"
+  ].forEach(function (k) {
+    if (f[k] != null && String(f[k]).trim()) slimFields[k] = String(f[k]).slice(0, k.indexOf("body") !== -1 ? 900 : 400);
+  });
+  var userMessage = [
+    "Judge this Live scored case.",
+    "",
+    "CASE CONTEXT (JSON):",
+    JSON.stringify(
+      {
+        case_id: row.case_id,
+        company_name: row.company_name,
+        domain: row.domain,
+        event_headline: row.event_headline,
+        event_summary: String(row.event_summary || "").slice(0, 800),
+        event_date: row.event_date,
+        source_url: row.source_url,
+        sector: row.sector,
+        entity_note: row.entity_note,
+        partner_human_action: row.human || ""
+      },
+      null,
+      2
+    ),
+    "",
+    "AGENT OUTPUT (JSON):",
+    JSON.stringify(slimFields, null, 2)
+  ].join("\n");
+  var upstream = await fetch("https://api.anthropic.com/v1/messages", {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      "x-api-key": env.ANTHROPIC_API_KEY,
+      "anthropic-version": "2023-06-01"
+    },
+    body: JSON.stringify({
+      model: ANTHROPIC_LIVE_MODEL,
+      max_tokens: 400,
+      system: LLM_JUDGE_SYSTEM_PROMPT(),
+      messages: [{ role: "user", content: userMessage }]
+    })
+  });
+  var data = await upstream.json().catch(function () {
+    return null;
+  });
+  if (!upstream.ok) {
+    return {
+      ok: false,
+      detail: (data && data.error && data.error.message) || ("Anthropic HTTP " + upstream.status)
+    };
+  }
+  var content = "";
+  if (data && data.content && data.content.length) {
+    content = data.content
+      .map(function (part) {
+        return part.text || "";
+      })
+      .join("\n");
+  }
+  var parsed = parseJudgeLabeledOutput(content);
+  return { ok: true, judge: parsed, raw: String(content || "").slice(0, 600) };
+}
+
+async function runJudgeBatch(env, opts) {
+  opts = opts || {};
+  if (!env.DB) return { ok: false, detail: "store_missing" };
+  var extras = (await kvGet(env, "extras")) || { events: [] };
+  var results = (await kvGet(env, "results")) || {};
+  var rows = collectScoredCasesForJudge(extras, results, opts.limit);
+  var outcomes = [];
+  var looks = 0;
+  var needs = 0;
+  var errors = 0;
+  var i;
+  for (i = 0; i < rows.length; i++) {
+    var row = rows[i];
+    try {
+      var judged = await judgeOneScoredCase(env, row);
+      if (!judged.ok) {
+        errors += 1;
+        outcomes.push({
+          case_id: row.case_id,
+          company_name: row.company_name,
+          domain: row.domain,
+          agent_decision: (row.fields && row.fields.decision) || "",
+          human: row.human || "",
+          ok: false,
+          detail: judged.detail || "judge_failed"
+        });
+        continue;
+      }
+      var j = judged.judge;
+      if (j.verdict === "looks right") looks += 1;
+      else needs += 1;
+      outcomes.push({
+        case_id: row.case_id,
+        company_name: row.company_name,
+        domain: row.domain,
+        agent_decision: (row.fields && row.fields.decision) || "",
+        human: row.human || "",
+        ok: true,
+        verdict: j.verdict,
+        decision_ok: j.decision_ok,
+        legaltech_ok: j.legaltech_ok,
+        why_faithful: j.why_faithful,
+        draft_ok: j.draft_ok,
+        reason: j.reason
+      });
+      try {
+        await env.DB.prepare(
+          "INSERT INTO audit (created_at, case_id, company_name, agent_decision, human_action, detail) VALUES (?, ?, ?, ?, ?, ?)"
+        )
+          .bind(
+            new Date().toISOString(),
+            String(row.case_id || "").slice(0, 64),
+            String(row.company_name || "").slice(0, 200),
+            "judge/" + j.verdict,
+            "llm_judge",
+            String(j.reason || "").slice(0, 500)
+          )
+          .run();
+      } catch (auditErr) {
+        /* keep batch going */
+      }
+    } catch (e) {
+      errors += 1;
+      outcomes.push({
+        case_id: row.case_id,
+        company_name: row.company_name,
+        ok: false,
+        detail: String((e && e.message) || e)
+      });
+    }
+  }
+  var summary = {
+    ok: true,
+    at: new Date().toISOString(),
+    source: opts.source || "manual",
+    judged: outcomes.length,
+    looks_right: looks,
+    needs_attention: needs,
+    errors: errors,
+    outcomes: outcomes
+  };
+  await kvPut(env, "judge_status", summary);
+  return summary;
+}
+
+async function handleJudgeBatchRequest(request, env, cors) {
+  if (!env.DB) return storeMissing(cors);
+  var limit = 25;
+  try {
+    if (request.method === "POST") {
+      var body = await request.json().catch(function () {
+        return null;
+      });
+      if (body && body.limit != null) limit = body.limit;
+    } else {
+      var url = new URL(request.url);
+      if (url.searchParams.get("limit")) limit = url.searchParams.get("limit");
+    }
+  } catch (e) {
+    /* default */
+  }
+  var summary = await runJudgeBatch(env, { limit: limit, source: "manual" });
   return jsonResponse(summary, summary.ok ? 200 : 500, cors);
 }
 
@@ -8535,6 +8827,7 @@ export default {
           routes: [
             "/v1/messages",
             "/v1/auto-analyze",
+            "/v1/judge-batch",
             "/v1/exa-ingest",
             "/v1/verify-company",
             "/v1/repair-entities",
@@ -8605,6 +8898,14 @@ export default {
       }
       if (hunterGithubOrigin(origin)) return githubIoPublicBlocked(cors, "Auto-analyze");
       return handleAutoAnalyzeRequest(request, env, cors);
+    }
+
+    if (path === "/v1/judge-batch") {
+      if (request.method !== "POST" && request.method !== "GET") {
+        return jsonResponse({ error: "Use GET or POST /v1/judge-batch" }, 405, cors);
+      }
+      if (hunterGithubOrigin(origin)) return githubIoPublicBlocked(cors, "Judge batch");
+      return handleJudgeBatchRequest(request, env, cors);
     }
 
     if (path === "/v1/sequence-dispatch") {

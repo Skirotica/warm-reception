@@ -16,5 +16,6 @@ These files describe synthetic practice cases and the Black Gavel voice. They ar
 | `approved_email_examples_partnerC.md` | Approved voice examples for one partner. |
 | `approved_email_examples_partnerN.md` | Approved voice examples for the other partner. |
 | `summary_table_example.md` | What a Go, No-go, and Ambiguous summary should look like on screen. |
+| `llm-judge-rubric.md` | Offline LLM-as-a-Judge rubric for Live scored cases (legaltech → decision table → faithful why → drafts). |
 
 Go is Table 1. No-go is Table 2. Ambiguous is Table 3. A partner still approves, edits, or escalates before anything is treated as sent.
