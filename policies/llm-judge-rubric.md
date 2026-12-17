@@ -39,10 +39,14 @@ reason: one plain sentence
 - Sparse Hunter roster with Would-go Ambiguous is correct Live behavior.
 - Identical CTAs across emails is preference only unless structure is wrong.
 
-## Calibration with humans
+## The judge is the scorer
 
-Partner **Approve** ≈ pass. **Edit** on changed emails ≈ rewrite fail for draft quality. **Escalate** is a separate path, not an automatic judge fail. Spot-check every case the judge marks `needs attention`, and a sample of `looks right`.
+Pass rate and dimension rates are the evaluation. Partners do **not** re-score the queue. Calibration samples about **10%** of partner-touched cases (Approve-like vs Edit-like) to check whether the judge still agrees with humans — not a full human re-review.
+
+- Partner **Approve** / **In Talks** / **In Sequence** ≈ expect `looks right`
+- Partner **Edit** ≈ expect `needs attention`
+- **Escalate** is out of band for calibration
 
 ## Where this runs
 
-Offline batch on the Worker (`POST /v1/judge-batch`), against recent scored store results. Not on every Auto-score pass until cost and agreement with partner edits look good. The Live **Review agent** stretch remains the optional inline critique before the human gate.
+Offline batch on the Worker (`POST /v1/judge-batch`). Live shows the Agent judge scoreboard from `judge_status`. Not on every Auto-score pass. The Live **Review agent** stretch remains optional inline critique before the human gate.

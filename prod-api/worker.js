@@ -2075,6 +2075,7 @@ async function storeSnapshot(env, cors) {
         dnc: (await kvGet(env, "dnc")) || [],
         dispatch_status: (await kvGet(env, "dispatch_status")) || null,
         judge_status: (await kvGet(env, "judge_status")) || null,
+        judge_history: (await kvGet(env, "judge_history")) || null,
         auto_analyze: null
       },
       200,
@@ -5256,6 +5257,110 @@ async function judgeOneScoredCase(env, row) {
   return { ok: true, judge: parsed, raw: String(content || "").slice(0, 600) };
 }
 
+function dimBucket() {
+  return { yes: 0, no: 0, unclear: 0, n_a: 0, rate: null };
+}
+
+function tallyDimension(bucket, value) {
+  var v = String(value || "unclear").toLowerCase();
+  if (v === "yes") bucket.yes += 1;
+  else if (v === "no") bucket.no += 1;
+  else if (v === "n/a" || v === "na") bucket.n_a += 1;
+  else bucket.unclear += 1;
+}
+
+function finalizeDimensionRate(bucket) {
+  var den = bucket.yes + bucket.no;
+  bucket.rate = den ? Math.round((bucket.yes / den) * 1000) / 1000 : null;
+  return bucket;
+}
+
+function humanSignalForCalibration(human) {
+  var h = String(human || "").toLowerCase();
+  if (!h) return "";
+  if (/approve|in talks|in sequence|in conversation/.test(h)) return "approve_like";
+  if (/^edit\b|rewrit/.test(h)) return "edit_like";
+  return "";
+}
+
+/** Build scoreboard metrics. The judge is the scorer — humans only calibrate a ~10% sample. */
+function buildJudgeScoreboard(outcomes) {
+  var looks = 0;
+  var needs = 0;
+  var errors = 0;
+  var dims = {
+    decision_ok: dimBucket(),
+    legaltech_ok: dimBucket(),
+    why_faithful: dimBucket(),
+    draft_ok: dimBucket()
+  };
+  var labeled = [];
+  var i;
+  for (i = 0; i < outcomes.length; i++) {
+    var o = outcomes[i];
+    if (!o || !o.ok) {
+      errors += 1;
+      continue;
+    }
+    if (o.verdict === "looks right") looks += 1;
+    else needs += 1;
+    tallyDimension(dims.decision_ok, o.decision_ok);
+    tallyDimension(dims.legaltech_ok, o.legaltech_ok);
+    tallyDimension(dims.why_faithful, o.why_faithful);
+    tallyDimension(dims.draft_ok, o.draft_ok);
+    var signal = humanSignalForCalibration(o.human);
+    if (signal) {
+      labeled.push({
+        case_id: o.case_id,
+        company_name: o.company_name,
+        agent_decision: o.agent_decision || "",
+        human: o.human || "",
+        human_signal: signal,
+        verdict: o.verdict
+      });
+    }
+  }
+  Object.keys(dims).forEach(function (k) {
+    finalizeDimensionRate(dims[k]);
+  });
+  var scored = looks + needs;
+  var passRate = scored ? Math.round((looks / scored) * 1000) / 1000 : null;
+  // ~10% of partner-touched cases (min 1 when any exist, max 5 per batch).
+  var sampleTarget = labeled.length ? Math.min(5, Math.max(1, Math.ceil(labeled.length * 0.1))) : 0;
+  var samples = labeled.slice(0, sampleTarget).map(function (row) {
+    var expectPass = row.human_signal === "approve_like";
+    var judgePass = row.verdict === "looks right";
+    return {
+      case_id: row.case_id,
+      company_name: row.company_name,
+      agent_decision: row.agent_decision,
+      human: row.human,
+      human_signal: row.human_signal,
+      verdict: row.verdict,
+      agree: expectPass === judgePass
+    };
+  });
+  var agreeN = 0;
+  samples.forEach(function (s) {
+    if (s.agree) agreeN += 1;
+  });
+  return {
+    judged: outcomes.length,
+    scored: scored,
+    looks_right: looks,
+    needs_attention: needs,
+    errors: errors,
+    pass_rate: passRate,
+    dimensions: dims,
+    calibration: {
+      eligible: labeled.length,
+      sample_size: samples.length,
+      agreement_rate: samples.length ? Math.round((agreeN / samples.length) * 1000) / 1000 : null,
+      samples: samples
+    }
+  };
+}
+
 async function runJudgeBatch(env, opts) {
   opts = opts || {};
   if (!env.DB) return { ok: false, detail: "store_missing" };
@@ -5263,16 +5368,12 @@ async function runJudgeBatch(env, opts) {
   var results = (await kvGet(env, "results")) || {};
   var rows = collectScoredCasesForJudge(extras, results, opts.limit);
   var outcomes = [];
-  var looks = 0;
-  var needs = 0;
-  var errors = 0;
   var i;
   for (i = 0; i < rows.length; i++) {
     var row = rows[i];
     try {
       var judged = await judgeOneScoredCase(env, row);
       if (!judged.ok) {
-        errors += 1;
         outcomes.push({
           case_id: row.case_id,
           company_name: row.company_name,
@@ -5285,8 +5386,6 @@ async function runJudgeBatch(env, opts) {
         continue;
       }
       var j = judged.judge;
-      if (j.verdict === "looks right") looks += 1;
-      else needs += 1;
       outcomes.push({
         case_id: row.case_id,
         company_name: row.company_name,
@@ -5299,7 +5398,7 @@ async function runJudgeBatch(env, opts) {
         legaltech_ok: j.legaltech_ok,
         why_faithful: j.why_faithful,
         draft_ok: j.draft_ok,
-        reason: j.reason
+        reason: String(j.reason || "").slice(0, 280)
       });
       try {
         await env.DB.prepare(
@@ -5318,7 +5417,6 @@ async function runJudgeBatch(env, opts) {
         /* keep batch going */
       }
     } catch (e) {
-      errors += 1;
       outcomes.push({
         case_id: row.case_id,
         company_name: row.company_name,
@@ -5327,17 +5425,44 @@ async function runJudgeBatch(env, opts) {
       });
     }
   }
+  var board = buildJudgeScoreboard(outcomes);
   var summary = {
     ok: true,
     at: new Date().toISOString(),
     source: opts.source || "manual",
-    judged: outcomes.length,
-    looks_right: looks,
-    needs_attention: needs,
-    errors: errors,
+    judged: board.judged,
+    scored: board.scored,
+    looks_right: board.looks_right,
+    needs_attention: board.needs_attention,
+    errors: board.errors,
+    pass_rate: board.pass_rate,
+    dimensions: board.dimensions,
+    calibration: board.calibration,
     outcomes: outcomes
   };
   await kvPut(env, "judge_status", summary);
+  try {
+    var hist = (await kvGet(env, "judge_history")) || { runs: [] };
+    if (!Array.isArray(hist.runs)) hist.runs = [];
+    hist.runs.unshift({
+      at: summary.at,
+      source: summary.source,
+      scored: summary.scored,
+      pass_rate: summary.pass_rate,
+      looks_right: summary.looks_right,
+      needs_attention: summary.needs_attention,
+      errors: summary.errors,
+      dimensions: summary.dimensions,
+      calibration: {
+        sample_size: summary.calibration.sample_size,
+        agreement_rate: summary.calibration.agreement_rate
+      }
+    });
+    hist.runs = hist.runs.slice(0, 12);
+    await kvPut(env, "judge_history", hist);
+  } catch (histErr) {
+    /* non-blocking */
+  }
   return summary;
 }
 

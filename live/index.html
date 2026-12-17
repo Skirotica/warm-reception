@@ -2175,6 +2175,17 @@ body.is-public-github .private-store-only { display: none !important; }
 .sandbox-bar .sandbox-rate.is-met { color: var(--ok); }
 .sandbox-bar .sandbox-rate.is-short { color: var(--warn); }
 .sandbox-bar .sandbox-meta { color: var(--ink-2); font-size: var(--fs-0); margin-top: var(--sp-1); }
+.judge-bar { margin-top: var(--sp-4); padding-top: var(--sp-3); border-top: var(--border-w) solid var(--line); }
+.judge-bar .judge-dims {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-3);
+  margin: var(--sp-2) 0;
+  font-size: var(--fs-0);
+  color: var(--ink-2);
+}
+.judge-bar .judge-dims span { white-space: nowrap; }
+.judge-bar .judge-actions { display: flex; gap: var(--sp-2); align-items: center; flex-wrap: wrap; margin-top: var(--sp-2); }
 .dispatch-bar {
   margin-top: var(--sp-3);
   padding-top: var(--sp-3);
@@ -2411,6 +2422,17 @@ body.is-geetm-managed .queue-expand .run-actions { display: none !important; }
                   <p class="intake-help">Share of emails the agent wrote that a partner approved without editing. Each sequence has up to four emails. Approve as written counts those emails as passes. Edit counts only the emails that actually changed as rewrites. Escalates do not count. Need 75% of emails accepted as written, on at least 32 reviewed emails (about 8 sequences). Real mailbox send stays locked in this step.</p>
                   <div class="sandbox-rate" id="sandbox-rate">-</div>
                   <p class="sandbox-meta" id="sandbox-meta">Save API and Save code to load the partner log.</p>
+                  <div class="judge-bar private-store-only" id="judge-bar">
+                    <h3>Agent judge</h3>
+                    <p class="intake-help">Offline LLM-as-a-Judge scores scored Live cases against the rubric. The pass rate is the evaluation — not a list for you to re-judge. Calibration samples about 10% of partner-touched cases to check judge drift.</p>
+                    <div class="sandbox-rate" id="judge-rate">-</div>
+                    <div class="judge-dims" id="judge-dims" hidden></div>
+                    <p class="sandbox-meta" id="judge-meta">Save API and Save code to load the last judge run.</p>
+                    <div class="judge-actions">
+                      <button type="button" class="btn" id="btn-run-judge">Run judge</button>
+                      <span class="meta" id="judge-run-status"></span>
+                    </div>
+                  </div>
                   <div class="dispatch-bar" id="dispatch-bar">
                     <h3>Sequence dispatch</h3>
                     <p class="intake-help">After Approve, the sequence moves on the calendar. Email steps send on schedule. LinkedIn, phone, and SMS are yours. Use Step Completed when you have sent one. If that day passes and you did not send it, the step is marked skipped and the sequence continues.</p>
@@ -2947,6 +2969,7 @@ body.is-geetm-managed .queue-expand .run-actions { display: none !important; }
 
     var STORE_RESULTS = {};
     var DISPATCH_STATUS = null;
+    var JUDGE_STATUS = null;
     var CLIENT_BOOK = [];
     var DNC_LIST = [];
     var DNC_REASON_OPTIONS = [
@@ -14407,6 +14430,7 @@ body.is-geetm-managed .queue-expand .run-actions { display: none !important; }
       if (!stats.total) {
         metaEl.textContent = "No reviewed emails yet. Run a Go case, then Approve the emails as written or Edit only what needs a rewrite. Real mailbox send stays locked.";
         renderDispatchBar();
+        renderJudgeBar();
         return;
       }
       var split =
@@ -14419,6 +14443,7 @@ body.is-geetm-managed .queue-expand .run-actions { display: none !important; }
       if (stats.met) {
         metaEl.textContent = split + " Quality bar met: 75% of emails approved without edit. Real mailbox send still locked until Chad opens that step.";
         renderDispatchBar();
+        renderJudgeBar();
         return;
       }
       if (stats.total < stats.minN) {
@@ -14430,10 +14455,131 @@ body.is-geetm-managed .queue-expand .run-actions { display: none !important; }
           stats.minN +
           ") before this quality check can pass. Real mailbox send stays locked.";
         renderDispatchBar();
+        renderJudgeBar();
         return;
       }
       metaEl.textContent = split + " Below 75% of emails approved without edit. The agent’s drafts need work. Real mailbox send stays locked.";
       renderDispatchBar();
+      renderJudgeBar();
+    }
+
+    function pctLabel(rate) {
+      if (rate == null || !isFinite(rate)) return "—";
+      return Math.round(Number(rate) * 100) + "%";
+    }
+
+    function renderJudgeBar() {
+      var panel = document.getElementById("judge-bar");
+      var rateEl = document.getElementById("judge-rate");
+      var dimsEl = document.getElementById("judge-dims");
+      var metaEl = document.getElementById("judge-meta");
+      var runBtn = document.getElementById("btn-run-judge");
+      if (!panel || !rateEl || !metaEl) return;
+      if (IS_PUBLIC_GITHUB_LIVE || !IS_LIVE) {
+        panel.hidden = true;
+        return;
+      }
+      panel.hidden = false;
+      if (runBtn) runBtn.hidden = !IS_GEETM_MANAGED && !prodApiBase();
+      var s = JUDGE_STATUS && typeof JUDGE_STATUS === "object" ? JUDGE_STATUS : null;
+      if (!s || !s.scored) {
+        rateEl.textContent = "-";
+        rateEl.classList.remove("is-met", "is-short");
+        if (dimsEl) {
+          dimsEl.hidden = true;
+          dimsEl.innerHTML = "";
+        }
+        metaEl.textContent = "No judge run yet. Run judge scores recent Live cases offline. The pass rate is the quality signal.";
+        return;
+      }
+      var pct = Math.round((Number(s.pass_rate) || 0) * 100);
+      rateEl.textContent = pct + "%";
+      rateEl.classList.toggle("is-met", pct >= 70);
+      rateEl.classList.toggle("is-short", pct < 70);
+      if (dimsEl) {
+        var d = s.dimensions || {};
+        var bits = [
+          ["Decision", d.decision_ok],
+          ["Legaltech", d.legaltech_ok],
+          ["Why faithful", d.why_faithful],
+          ["Draft", d.draft_ok]
+        ]
+          .map(function (pair) {
+            return "<span>" + pair[0] + " " + pctLabel(pair[1] && pair[1].rate) + "</span>";
+          })
+          .join("");
+        dimsEl.innerHTML = bits;
+        dimsEl.hidden = !bits;
+      }
+      var when = s.at ? String(s.at).replace("T", " ").replace(/\.\d+Z$/, " UTC") : "";
+      var cal = s.calibration || {};
+      var calLine =
+        cal.sample_size > 0
+          ? " Calibration " +
+            pctLabel(cal.agreement_rate) +
+            " agree on " +
+            cal.sample_size +
+            " partner-touched sample" +
+            (cal.eligible ? " (of " + cal.eligible + " eligible)." : ".")
+          : " No partner-touched cases in this batch for calibration.";
+      metaEl.textContent =
+        (s.looks_right || 0) +
+        " looks right / " +
+        (s.needs_attention || 0) +
+        " needs attention on " +
+        (s.scored || 0) +
+        " scored" +
+        (s.errors ? " (" + s.errors + " errors)" : "") +
+        (when ? ". Last run " + when + "." : ".") +
+        calLine;
+    }
+
+    async function runLiveJudgeBatch() {
+      var statusEl = document.getElementById("judge-run-status");
+      var runBtn = document.getElementById("btn-run-judge");
+      if (!prodApiBase()) {
+        if (statusEl) statusEl.textContent = "Save the production API URL first.";
+        return;
+      }
+      if (runBtn) runBtn.disabled = true;
+      if (statusEl) statusEl.textContent = "Judging scored cases…";
+      try {
+        var res = await fetch(prodApiBase() + "/v1/judge-batch", {
+          method: "POST",
+          headers: Object.assign({ "content-type": "application/json" }, anthropicHeaders()),
+          body: JSON.stringify({ limit: 25 })
+        });
+        var data = await res.json().catch(function () {
+          return null;
+        });
+        if (!res.ok || !data || !data.ok) {
+          var detail = (data && (data.detail || data.error)) || ("HTTP " + res.status);
+          if (statusEl) statusEl.textContent = "Judge failed: " + String(detail).slice(0, 120);
+          return;
+        }
+        JUDGE_STATUS = data;
+        renderJudgeBar();
+        if (statusEl) {
+          statusEl.textContent =
+            "Pass rate " +
+            pctLabel(data.pass_rate) +
+            " on " +
+            (data.scored || 0) +
+            " scored.";
+        }
+        appendRunLog({
+          time: new Date().toLocaleTimeString(),
+          case_id: "JUDGE",
+          company_name: "(llm_judge)",
+          agent_decision: "pass_rate:" + pctLabel(data.pass_rate),
+          human_action: "_system",
+          detail: (data.looks_right || 0) + " looks right / " + (data.needs_attention || 0) + " needs attention"
+        });
+      } catch (err) {
+        if (statusEl) statusEl.textContent = "Judge failed: " + String((err && err.message) || err).slice(0, 120);
+      } finally {
+        if (runBtn) runBtn.disabled = false;
+      }
     }
 
     function isManualChannelStep(step) {
@@ -19708,6 +19854,9 @@ body.is-geetm-managed .queue-expand .run-actions { display: none !important; }
       if (data.dispatch_status && typeof data.dispatch_status === "object") {
         DISPATCH_STATUS = data.dispatch_status;
       }
+      if (data.judge_status && typeof data.judge_status === "object") {
+        JUDGE_STATUS = data.judge_status;
+      }
       renderDispatchBar();
       renderDncList();
       remountQueue();
@@ -19715,6 +19864,7 @@ body.is-geetm-managed .queue-expand .run-actions { display: none !important; }
       if (selectedCaseId && CASE_UI[selectedCaseId]) restoreResultIntoRow(CASE_UI[selectedCaseId]);
       if (prodApiStatus) prodApiStatus.textContent = "API, code, and store connected";
       renderSandboxBar();
+      renderJudgeBar();
       // Never start scoring from hydrate/login. Offline Exa cron owns scoring.
       if (IS_GEETM_MANAGED) {
         rebuildQueueEvents();
@@ -21443,6 +21593,13 @@ body.is-geetm-managed .queue-expand .run-actions { display: none !important; }
           geetmAnalyzeBtn.disabled = false;
           syncGeeTmRetryPendingButton();
         }
+      });
+    }
+
+    var runJudgeBtn = document.getElementById("btn-run-judge");
+    if (runJudgeBtn) {
+      runJudgeBtn.addEventListener("click", function () {
+        runLiveJudgeBatch();
       });
     }
 
