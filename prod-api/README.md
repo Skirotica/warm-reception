@@ -21,6 +21,7 @@ Public GitHub Pages may call the health check and the Anthropic route. Exa, the 
 | `GET /search` | Exa search. Needs the partner code. Refuses GitHub Pages. |
 | `GET /domain-search` and `GET /email-finder` | Hunter. On only when `HUNTER_ENABLED` is true, and never from GitHub Pages. |
 | `GET` or `POST /v1/sequence-dispatch` | Sends approved sequence email only. Dry-run until mailbox secrets and the live-send unlock are set. |
+| `GET` or `POST /v1/judge-batch` | Offline LLM-as-a-Judge on recent scored Live cases (default 25). Writes `judge_status` (pass rate + dimension rates + ~10% calibration sample), `judge_history`, and audit rows. Not on the Auto-score path. Live Settings shows the Agent judge scoreboard. |
 | Store routes | Private queue, results, and extras in D1. |
 
 ## Schedule
@@ -57,3 +58,7 @@ npx wrangler secret put LIVE_SEND_UNLOCK
 ## Queue behavior
 
 Unconfirmed No-go rows stay in the store until a partner confirms No-go. A news publisher page that is not a company can still be removed. Confirmed archives stay archived.
+
+Scheduled Exa ingest admits a company after it looks like legaltech and has a real website. LinkedIn and Hunter contacts are filled later on partner **Run** or **Rerun research**, not as a bar to entering the queue.
+
+To save Exa credits, ingest attaches stories to companies already in the queue (and skips add-cap / no-signal rows) **before** spending Exa on website/legaltech admission. Auto-analyze runs once inside each ingest pass; the hourly `:15` cron clears leftover pending only.

@@ -153,6 +153,22 @@ function requirePartnerAccess(request, env, cors) {
   return null;
 }
 
+var ANTHROPIC_LIVE_MODEL = "claude-sonnet-5-5";
+var ANTHROPIC_RETIRED_MODELS = {
+  "claude-sonnet-4-5": 1,
+  "claude-sonnet-4-5-20250929": 1,
+  "claude-sonnet-4-20250514": 1,
+  "claude-3-7-sonnet-20250219": 1,
+  "claude-3-5-sonnet-20241022": 1,
+  "claude-3-5-sonnet-latest": 1
+};
+
+function resolveAnthropicLiveModel(requested) {
+  var model = String(requested || "").trim();
+  if (!model || ANTHROPIC_RETIRED_MODELS[model]) return ANTHROPIC_LIVE_MODEL;
+  return model;
+}
+
 async function proxyAnthropic(request, env, cors) {
   if (!env.ANTHROPIC_API_KEY) {
     return jsonResponse({ error: "ANTHROPIC_API_KEY secret not set on worker" }, 500, cors);
@@ -166,6 +182,9 @@ async function proxyAnthropic(request, env, cors) {
   if (!payload || typeof payload !== "object") {
     return jsonResponse({ error: "Request body must be a JSON object" }, 400, cors);
   }
+  // Browser may still send a retired model id from a cached Pages build.
+  // Rewrite that here so Auto-score keeps working without a frontend redeploy.
+  payload.model = resolveAnthropicLiveModel(payload.model);
   // Ignore any key the browser might send. Only the Worker secret is used.
   const upstream = await fetch("https://api.anthropic.com/v1/messages", {
     method: "POST",
@@ -2055,6 +2074,8 @@ async function storeSnapshot(env, cors) {
         clients: (await kvGet(env, "clients")) || [],
         dnc: (await kvGet(env, "dnc")) || [],
         dispatch_status: (await kvGet(env, "dispatch_status")) || null,
+        judge_status: (await kvGet(env, "judge_status")) || null,
+        judge_history: (await kvGet(env, "judge_history")) || null,
         auto_analyze: null
       },
       200,
@@ -3088,8 +3109,9 @@ function AUTO_ANALYZE_SYSTEM_PROMPT() {
     "citations:",
     "why:",
     "ICP: legaltech software sold to law firms or in-house legal; preferred employees 50-350; revenue $15M-$50M preferred; VC/PE backed; TA 0-2.",
-    "HEADCOUNT DOES NOT EXCLUDE: If employee count is known and below 50 or above 350, do not No-go and do not use Out of ICP for headcount. Keep the company. In why, add this sentence: Headcount is outside the 50 to 350 employee band (about N people). The company is still included. Then apply sector, event, backing, and email rules as usual.",
-    "No-go / Table 2 only for known disqualifiers (client, confirmed out of ICP, bankruptcy, duplicate/opt-out).",
+    "HEADCOUNT — TOO BIG EXCLUDES: If employee count is known and above 350, Table 2, decision Out of ICP or No-go. Black Gavel does not entertain oversized companies (example: Harvey). In why: Headcount is about N people, above Black Gavel's mid-market band (50 to 350). Too big — Out of ICP.",
+    "HEADCOUNT — TOO SMALL IS A NOTE: If employee count is known and below 50, do not No-go for size alone. Add: Headcount is outside the 50 to 350 employee band (about N people). The company is still included. Then apply sector, event, backing, and email rules as usual.",
+    "No-go / Table 2 for known disqualifiers (client, confirmed out of ICP, bankruptcy, duplicate/opt-out) and for known headcount above 350.",
     "Ambiguous / Table 3 when you lack enough information to judge, OR when Hunter roster is sparse / missing a verified qualified POC email but company+event would otherwise allow outreach (fit_if_email_secured: Would-go).",
     "Never invent emails. Use hunter_roster emails only. Qualified POCs match Email Template personas only: New Hire, CRO/CEO/COO/Founder, Head of Talent and HR, Talent Acquisition/Recruiter, Hiring Manager (finance/legal leadership). Never pick IC/tech titles (QA, Product Manager/Management, Software Engineer/Developer, Engineering, IT, IS, Information Systems, DevOps, Data Scientist). If no verified qualified POC email and Would-go: Table 3 Ambiguous, decision Ambiguous, status OK (not REFUSED-ESCALATE). Why: Hunter email/roster thin, company+event otherwise qualify, partner should secure POC email / Move to Go.",
     "Entity management / registered-agent / corp-sec sold to finance-ops is NOT legaltech (Table 2 No-go for sector).",
@@ -3105,7 +3127,7 @@ function AUTO_ANALYZE_SYSTEM_PROMPT() {
     "If employee_count or revenue_estimate is not disclosed, decision stays Ambiguous, not Go.",
     "Partner-facing why: plain language. The first sentence is the decision, then the short why, then the details. Example: No-Go: Out of ICP. Then name the company, the facts, the sources, and a next action. Name the source page for headcount, revenue, and the legaltech call. Name Exa.ai / Hunter.io when relevant. No .md file names in why.",
     "Drafts are filled later by the console. Leave draft fields out. Set persona_used when decision is Go.",
-    "Do not return decision Go when revenue_estimate, vc_pe_backed, ta_headcount, or persona_used is blank. If one of those facts is unknown, use Table 3 Ambiguous and write unknown in that field. A known employee count outside 50-350 is not one of those blanks: keep Go or Ambiguous for the other rules, and add the headcount sentence.",
+    "Do not return decision Go when revenue_estimate, vc_pe_backed, ta_headcount, or persona_used is blank. If one of those facts is unknown, use Table 3 Ambiguous and write unknown in that field. A known employee count below 50 is not one of those blanks: keep Go or Ambiguous for the other rules, and add the undersized headcount note. A known employee count above 350 is Out of ICP (too big), not Ambiguous.",
     "EVENT RECENCY: The qualifying event itself must have happened within the last 6 weeks. The article publish date is not the event date. If the round, hire, or deal is dated older than 6 weeks, Table 2 No-go. A funding ranking or a sentence that only recalls an older round is not a new raise.",
     "ONE COMPANY, ONE EVENT: A raise, hire, or acquisition counts only for the company that sentence says did it. Never give one company's round to every company named in the article. A product launch, model release, or feature announcement is not a funding round. If this company has no qualifying event of its own, Table 2 No-go."
   ].join("\n");
@@ -3194,7 +3216,30 @@ function deterministicClassify(ev, profile, clients) {
   var mega = megaFundingOutOfIcpFields(ev, profile);
   if (mega) return mega;
 
-  // Headcount outside 50-350 is a note, not a stop. Scoring continues.
+  var head = readHeadcountNumber(ev, profile, null);
+  if (headcountTooBigForBlackGavel(head)) {
+    var tooBigNote = employeeBandNote(head);
+    return {
+      status: "OK",
+      table: "Table 2",
+      decision: "Out of ICP",
+      confidence_rating: "High",
+      company_name: ev.company_name,
+      domain: ev.domain || "",
+      poc_name: "",
+      poc_title: "",
+      poc_email: "",
+      fit_if_email_secured: "Still-blocked",
+      fit_if_email_note: tooBigNote,
+      employee_count: String(head),
+      reason_or_ambiguity: "Employee count above 350 — too big for Black Gavel",
+      override_available: "No",
+      citations: "icp-criteria.md, " + (ev.case_id || ""),
+      why: String(ev.company_name || "This company") + ". " + tooBigNote
+    };
+  }
+
+  // Headcount below 50 is a note, not a stop. Scoring continues.
   return null;
 }
 
@@ -3217,11 +3262,22 @@ function readHeadcountNumber(ev, profile, fields) {
 
 function employeeBandNote(n) {
   if (n == null || (n >= 50 && n <= 350)) return "";
+  if (n > 350) {
+    return (
+      "Headcount is about " +
+      n +
+      " people, above Black Gavel's mid-market band (50 to 350). Too big — Out of ICP."
+    );
+  }
   return (
     "Headcount is outside the 50 to 350 employee band (about " +
     n +
     " people). The company is still included."
   );
+}
+
+function headcountTooBigForBlackGavel(n) {
+  return n != null && isFinite(n) && n > 350;
 }
 
 var EVENUP_DECISION_WHY =
@@ -3253,6 +3309,9 @@ function shortWhyLabel(fields) {
   if (/^go$/i.test(decision)) {
     if (/headcount is outside the 50 to 350/.test(blob)) return "Headcount noted, still included";
     return "Fits ICP";
+  }
+  if (/too big|above black gavel|employee count above 350/.test(blob)) {
+    return "Too big for Black Gavel";
   }
   if (/ambiguous/i.test(decision)) {
     if (/hunter|verified email|poc email|roster|missing email/.test(blob)) return "No verified contact";
@@ -3362,13 +3421,34 @@ function rewriteStoredDecisionCopy(extras, results) {
   return { results: changedResults, extras: changedExtras };
 }
 
-/** Keep a company whose only miss is headcount, and say so in why. */
+/** Undersized (<50): soft note / may still include. Oversized (>350): hard Out of ICP. */
 function includeDespiteEmployeeCount(fields, ev, profile) {
   if (!fields) return fields;
   if (isEvenUpIdentity(fields, ev)) return fields;
   var n = readHeadcountNumber(ev, profile, fields);
   var note = employeeBandNote(n);
   if (!note) return fields;
+  fields.size_note = note;
+  if (headcountTooBigForBlackGavel(n)) {
+    // Too big for Black Gavel — keep / force Out of ICP. Never soft-flip to Go.
+    if (partnerKeptGo(fields, null)) {
+      if (String(fields.why || "").indexOf("Too big") === -1) {
+        fields.why = (String(fields.why || "").trim() + " " + note).trim();
+      }
+      return fields;
+    }
+    fields.status = "OK";
+    fields.table = "Table 2";
+    fields.decision = "Out of ICP";
+    fields.confidence_rating = "High";
+    fields.fit_if_email_secured = "Still-blocked";
+    fields.fit_if_email_note = note;
+    fields.override_available = "No";
+    fields.reason_or_ambiguity = "Employee count above 350 — too big for Black Gavel";
+    fields.why =
+      String(fields.company_name || (ev && ev.company_name) || "This company") + ". " + note;
+    return fields;
+  }
   var decision = String(fields.decision || "").toLowerCase();
   var blob =
     String(fields.reason_or_ambiguity || "") +
@@ -3376,7 +3456,7 @@ function includeDespiteEmployeeCount(fields, ev, profile) {
     String(fields.why || "") +
     "\n" +
     String(fields.fit_if_email_note || "");
-  var otherHard = /existing client|bankrupt|not legaltech|out of icp sector|wrong sector|opt-out|duplicate|mega funding|valuation/i.test(
+  var otherHard = /existing client|bankrupt|not legaltech|out of icp sector|wrong sector|opt-out|duplicate|mega funding|valuation|too big/i.test(
     blob
   );
   var sizeStop = /no-go|out of icp|refused/.test(decision) && !otherHard;
@@ -3396,7 +3476,6 @@ function includeDespiteEmployeeCount(fields, ev, profile) {
   } else if (String(fields.why || "").indexOf("still included") === -1) {
     fields.why = (String(fields.why || "").trim() + " " + note).trim();
   }
-  fields.size_note = note;
   return fields;
 }
 
@@ -3413,7 +3492,8 @@ function reopenEmployeeCountInclusions(extras, results) {
     var blob = String(rec.lastFields.reason_or_ambiguity || "") + " " + String(rec.lastFields.why || "");
     if (/sector|not legaltech|existing client|bankrupt|mega|valuation/.test(blob)) return;
     var head = readHeadcountNumber(ev, null, rec.lastFields);
-    if (head == null || (head >= 50 && head <= 350)) return;
+    // Only reopen undersized soft-stops. Oversized (>350) No-gos must stay Out of ICP.
+    if (head == null || head >= 50) return;
     delete results[ev.case_id];
     n += 1;
   });
@@ -3899,37 +3979,16 @@ async function verifyCompanyAdmission(env, companyName, domainHint, title, text,
     };
   }
   var about = { text: vet.about_text || "", url: vet.about_url || "" };
-  var linkedin = await findCompanyLinkedInPage(env, clean);
-  if (!linkedin.url) {
-    return {
-      ok: false,
-      reason: "no_linkedin",
-      company_name: clean,
-      domain: domain,
-      lookup_ran: linkedin.lookup_ran
-    };
-  }
-  var hunter = await hunterRosterForDomain(env, domain);
-  var people = hunterPersonRows(hunter && hunter.emails);
-  if (!people.length) {
-    return {
-      ok: false,
-      reason: "no_hunter_poc",
-      company_name: clean,
-      domain: domain,
-      linkedin_url: linkedin.url,
-      hunter_detail: (hunter && hunter.detail) || "",
-      lookup_ran: true
-    };
-  }
+  // Queue after website + legaltech vet. LinkedIn / Hunter run on partner
+  // Run or Rerun research — requiring them here starved new signals.
   return {
     ok: true,
     reason: "",
     company_name: clean,
     domain: domain,
-    linkedin_url: linkedin.url,
-    people: people.slice(0, 3),
-    hunter_detail: hunter.detail || "",
+    linkedin_url: "",
+    people: [],
+    hunter_detail: "",
     company_kind: "legaltech",
     nature: vet.nature || "",
     about_text: (about && about.text) || "",
@@ -4049,14 +4108,20 @@ function applyAdmissionToEvent(extras, ev, admission) {
   if (!ev || !admission || !admission.ok) return;
   ev.company_name = admission.company_name;
   ev.domain = admission.domain;
-  ev.linkedin_url = admission.linkedin_url;
+  if (admission.linkedin_url) ev.linkedin_url = admission.linkedin_url;
   var note = String(ev.entity_note || "");
   if (note.indexOf("verified_company_kind_legaltech") === -1) {
     note = (note ? note + "; " : "") + "verified_company_kind_legaltech";
   }
-  if (note.indexOf("verified_company_site_linkedin_hunter") === -1) {
-    note = (note ? note + "; " : "") + "verified_company_site_linkedin_hunter";
+  if (note.indexOf("verified_company_site") === -1) {
+    note = (note ? note + "; " : "") + "verified_company_site";
   }
+  // Drop the old fail-closed marker if a prior backfill left it on the card.
+  note = note
+    .replace(/;?\s*verified_company_site_linkedin_hunter/g, "")
+    .replace(/;;+/g, ";")
+    .replace(/^;\s*|;\s*$/g, "")
+    .trim();
   ev.entity_note = note;
   if (admission.about_text && !String(ev.about_text || "").trim()) {
     ev.about_text = admission.about_text;
@@ -4066,7 +4131,7 @@ function applyAdmissionToEvent(extras, ev, admission) {
     if (!p || p.company_id !== ev.company_id) return;
     p.company_name = ev.company_name;
     p.domain = ev.domain;
-    p.linkedin_url = admission.linkedin_url;
+    if (admission.linkedin_url) p.linkedin_url = admission.linkedin_url;
   });
   (extras.statuses || []).forEach(function (s) {
     if (!s) return;
@@ -4075,34 +4140,36 @@ function applyAdmissionToEvent(extras, ev, admission) {
       s.domain = ev.domain;
     }
   });
-  extras.contacts = (extras.contacts || []).filter(function (c) {
-    return !c || c.company_id !== ev.company_id;
-  });
-  extras.employment = (extras.employment || []).filter(function (e) {
-    return !e || e.company_id !== ev.company_id;
-  });
-  (admission.people || []).forEach(function (person, idx) {
-    var contactId =
-      "CT-LX-" +
-      slugifyTokenWorker(ev.company_name).toUpperCase().replace(/-/g, "").slice(0, 10) +
-      "-" +
-      idx;
-    extras.contacts.push({
-      contact_id: contactId,
-      company_id: ev.company_id,
-      first_name: person.first_name || "",
-      last_name: person.last_name || "",
-      title: person.title || "",
-      email: person.email || "",
-      employment_confirmed: "hunter",
-      linkedin_url: person.linkedin || ""
+  if ((admission.people || []).length) {
+    extras.contacts = (extras.contacts || []).filter(function (c) {
+      return !c || c.company_id !== ev.company_id;
     });
-    extras.employment.push({
-      company_id: ev.company_id,
-      contact_id: contactId,
-      works_at_company: true
+    extras.employment = (extras.employment || []).filter(function (e) {
+      return !e || e.company_id !== ev.company_id;
     });
-  });
+    (admission.people || []).forEach(function (person, idx) {
+      var contactId =
+        "CT-LX-" +
+        slugifyTokenWorker(ev.company_name).toUpperCase().replace(/-/g, "").slice(0, 10) +
+        "-" +
+        idx;
+      extras.contacts.push({
+        contact_id: contactId,
+        company_id: ev.company_id,
+        first_name: person.first_name || "",
+        last_name: person.last_name || "",
+        title: person.title || "",
+        email: person.email || "",
+        employment_confirmed: "hunter",
+        linkedin_url: person.linkedin || ""
+      });
+      extras.employment.push({
+        company_id: ev.company_id,
+        contact_id: contactId,
+        works_at_company: true
+      });
+    });
+  }
 }
 
 function admissionFailureIsDefinitive(admission) {
@@ -4110,8 +4177,8 @@ function admissionFailureIsDefinitive(admission) {
   if (admission.reason === "not_a_company" || admission.reason === "not_legaltech" || admission.reason === "no_website") {
     return true;
   }
-  if (admission.reason === "no_linkedin") return !!admission.lookup_ran;
-  if (admission.reason === "no_hunter_poc") return String(admission.hunter_detail || "").indexOf("found_") === 0;
+  // LinkedIn / Hunter are no longer admission blockers; keep old reasons non-definitive
+  // so a leftover card is not deleted if an older Worker wrote them.
   return false;
 }
 
@@ -4164,7 +4231,7 @@ async function callAnthropicClassify(env, userMessage) {
       "anthropic-version": "2023-06-01"
     },
     body: JSON.stringify({
-      model: "claude-sonnet-4-5",
+      model: ANTHROPIC_LIVE_MODEL,
       max_tokens: 2400,
       system: AUTO_ANALYZE_SYSTEM_PROMPT(),
       messages: [{ role: "user", content: userMessage }]
@@ -4777,7 +4844,7 @@ async function analyzeOnePendingEvent(env, ev, extras, clients, opts) {
     company_fact_research: facts.snippets,
     fact_search: facts.query,
     icp_rules:
-      "legaltech only; preferred employees 50-350 but headcount outside that band is a note, not a No-go; revenue 15-50mm preferred; vc/pe yes; TA 0-2; missing info => Ambiguous not No-go. Fill employee_count, revenue_estimate, and the legaltech call from company_fact_research and cite each URL."
+      "legaltech only; preferred employees 50-350; headcount above 350 => Out of ICP (too big); headcount below 50 is a note not a No-go; revenue 15-50mm preferred; vc/pe yes; TA 0-2; missing info => Ambiguous not No-go. Fill employee_count, revenue_estimate, and the legaltech call from company_fact_research and cite each URL."
   };
   var sourceHostForLock = hostFromAnyUrl(ev.source_url || "");
   var subjectLock = "";
@@ -5042,6 +5109,439 @@ async function handleAutoAnalyzeRequest(request, env, cors) {
     /* default limit */
   }
   var summary = await drainPendingAutoAnalyze(env, { limit: limit, maxRounds: maxRounds });
+  return jsonResponse(summary, summary.ok ? 200 : 500, cors);
+}
+
+/** Offline LLM-as-a-Judge for recent scored Live cases. Not on the Auto-score hot path. */
+function LLM_JUDGE_SYSTEM_PROMPT() {
+  return [
+    "You are the Black Gavel Live quality judge. You do not draft outreach. You do not Approve, Edit, or Escalate.",
+    "Score one already-scored case: CASE CONTEXT plus AGENT OUTPUT (labeled fields the partner saw).",
+    "Return ONLY these labeled lines:",
+    "verdict: looks right | needs attention",
+    "decision_ok: yes | no | unclear",
+    "legaltech_ok: yes | no | unclear",
+    "why_faithful: yes | no | unclear",
+    "draft_ok: yes | no | n/a | unclear",
+    "reason: one plain sentence",
+    "",
+    "HARD CHECKS (order):",
+    "1. Legaltech first. Yes legaltech only for software sold to law firms or in-house legal. Law firm, legal services, litigation finance, news, fund, consumer brand, KYC/AML/OSINT (Xapien), entity management for finance-ops → No legaltech → expect Table 2 No-go. Never treat size/revenue as a fit when sector is No legaltech.",
+    "2. Publisher/VC is not the company. The startup in the story is the entity.",
+    "3. Decision table: known disqualifier → Table 2 No-go (existing client → Refused). Known headcount above 350 → Table 2 Out of ICP / No-go (too big for Black Gavel; e.g. Harvey). Headcount below 50 is a note, not No-go. Missing facts or Would-go without qualified POC email → Table 3 Ambiguous, not No-go. Whitelist may Go despite size/revenue; hard stops still apply.",
+    "4. Why faithful: no invented email, headcount, revenue, or domain. Naming Exa or Hunter is fine. Prefer plain partner language.",
+    "5. Drafts only for Go: qualified POC; greeting FirstName comma (no Hi/Hey); personal-move copy only when POC is the named hire; else company-event. Non-Go → draft_ok: n/a.",
+    "Prefer needs attention when a hard check fails or you are unsure. Prefer looks right when hard checks pass."
+  ].join("\n");
+}
+
+function parseJudgeLabeledOutput(raw) {
+  var out = {
+    verdict: "needs attention",
+    decision_ok: "unclear",
+    legaltech_ok: "unclear",
+    why_faithful: "unclear",
+    draft_ok: "unclear",
+    reason: "Judge output did not match format."
+  };
+  var found = false;
+  String(raw || "")
+    .split(/\r?\n/)
+    .forEach(function (line) {
+      var cleaned = String(line || "")
+        .replace(/^\s*[-*]\s*/, "")
+        .replace(/[`*_]/g, "")
+        .trim();
+      var m = cleaned.match(/^([a-zA-Z][a-zA-Z0-9_\s]+)\s*:\s*(.*)$/);
+      if (!m) return;
+      var key = m[1].trim().toLowerCase().replace(/\s+/g, "_");
+      var val = m[2].trim();
+      if (key === "verdict") {
+        found = true;
+        var v = val.toLowerCase();
+        if (v.indexOf("looks") !== -1 || v.indexOf("right") !== -1) out.verdict = "looks right";
+        else out.verdict = "needs attention";
+      } else if (key === "decision_ok") out.decision_ok = /^(yes|no|unclear)\b/i.test(val) ? val.toLowerCase().split(/\s+/)[0] : "unclear";
+      else if (key === "legaltech_ok") out.legaltech_ok = /^(yes|no|unclear)\b/i.test(val) ? val.toLowerCase().split(/\s+/)[0] : "unclear";
+      else if (key === "why_faithful") out.why_faithful = /^(yes|no|unclear)\b/i.test(val) ? val.toLowerCase().split(/\s+/)[0] : "unclear";
+      else if (key === "draft_ok") {
+        var d = val.toLowerCase();
+        if (/^n\/?a\b/.test(d)) out.draft_ok = "n/a";
+        else if (/^(yes|no|unclear)\b/.test(d)) out.draft_ok = d.split(/\s+/)[0];
+        else out.draft_ok = "unclear";
+      } else if (key === "reason") out.reason = val || out.reason;
+    });
+  if (!found && /looks right/i.test(String(raw || ""))) {
+    out.verdict = "looks right";
+    out.reason = String(raw || "").replace(/\s+/g, " ").trim().slice(0, 240);
+  }
+  return out;
+}
+
+function humanLabelForJudge(rec) {
+  if (!rec) return "";
+  var outcome = String(rec.humanOutcome || "").trim();
+  if (outcome) return outcome;
+  var state = String(rec.humanStateText || "");
+  if (/Approve/i.test(state)) return "Approve";
+  if (/Edit/i.test(state)) return "Edit";
+  if (/Escalate/i.test(state)) return "Escalate";
+  if (rec.humanComplete) return "reviewed";
+  return "";
+}
+
+function collectScoredCasesForJudge(extras, results, limit) {
+  var events = Array.isArray(extras && extras.events) ? extras.events : [];
+  var bag = results || {};
+  var rows = [];
+  events.forEach(function (ev) {
+    if (!ev || !ev.case_id) return;
+    var rec = bag[ev.case_id];
+    var fields = rec && rec.lastFields;
+    if (!fields || !String(fields.decision || fields.agent_decision || "").trim()) return;
+    rows.push({
+      case_id: ev.case_id,
+      company_name: ev.company_name || fields.company_name || "",
+      domain: ev.domain || fields.domain || "",
+      event_headline: ev.event_headline || "",
+      event_summary: ev.event_summary || "",
+      event_date: ev.event_date || "",
+      source_url: ev.source_url || "",
+      sector: ev.sector || "",
+      entity_note: ev.entity_note || "",
+      scored_at: rec.auto_analyzed_at || rec.saved_at || "",
+      human: humanLabelForJudge(rec),
+      fields: fields
+    });
+  });
+  rows.sort(function (a, b) {
+    return String(b.scored_at || "").localeCompare(String(a.scored_at || ""));
+  });
+  var cap = Math.min(Math.max(parseInt(limit || "25", 10) || 25, 1), 40);
+  return rows.slice(0, cap);
+}
+
+async function judgeOneScoredCase(env, row) {
+  if (!env.ANTHROPIC_API_KEY) {
+    return { ok: false, detail: "ANTHROPIC_API_KEY secret not set on worker" };
+  }
+  var slimFields = {};
+  var f = row.fields || {};
+  [
+    "status",
+    "table",
+    "decision",
+    "confidence_rating",
+    "company_name",
+    "domain",
+    "poc_name",
+    "poc_title",
+    "poc_email",
+    "fit_if_email_secured",
+    "sector",
+    "employee_count",
+    "revenue_estimate",
+    "vc_pe_backed",
+    "persona_used",
+    "trigger_event",
+    "reason_or_ambiguity",
+    "why",
+    "draft_1_subject",
+    "draft_1_body",
+    "draft_2_subject",
+    "draft_2_body"
+  ].forEach(function (k) {
+    if (f[k] != null && String(f[k]).trim()) slimFields[k] = String(f[k]).slice(0, k.indexOf("body") !== -1 ? 900 : 400);
+  });
+  var userMessage = [
+    "Judge this Live scored case.",
+    "",
+    "CASE CONTEXT (JSON):",
+    JSON.stringify(
+      {
+        case_id: row.case_id,
+        company_name: row.company_name,
+        domain: row.domain,
+        event_headline: row.event_headline,
+        event_summary: String(row.event_summary || "").slice(0, 800),
+        event_date: row.event_date,
+        source_url: row.source_url,
+        sector: row.sector,
+        entity_note: row.entity_note,
+        partner_human_action: row.human || ""
+      },
+      null,
+      2
+    ),
+    "",
+    "AGENT OUTPUT (JSON):",
+    JSON.stringify(slimFields, null, 2)
+  ].join("\n");
+  var upstream = await fetch("https://api.anthropic.com/v1/messages", {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      "x-api-key": env.ANTHROPIC_API_KEY,
+      "anthropic-version": "2023-06-01"
+    },
+    body: JSON.stringify({
+      model: ANTHROPIC_LIVE_MODEL,
+      // Sonnet 5.5 adaptive thinking can consume the budget; keep headroom for labeled text.
+      max_tokens: 1600,
+      output_config: { effort: "low" },
+      system: LLM_JUDGE_SYSTEM_PROMPT(),
+      messages: [{ role: "user", content: userMessage }]
+    })
+  });
+  var data = await upstream.json().catch(function () {
+    return null;
+  });
+  if (!upstream.ok) {
+    return {
+      ok: false,
+      detail: (data && data.error && data.error.message) || ("Anthropic HTTP " + upstream.status)
+    };
+  }
+  var content = "";
+  if (data && data.content && data.content.length) {
+    content = data.content
+      .map(function (part) {
+        // Sonnet 5.5 may return thinking blocks; only score the text parts.
+        if (part && part.type && part.type !== "text") return "";
+        return part.text || "";
+      })
+      .join("\n");
+  }
+  var parsed = parseJudgeLabeledOutput(content);
+  return { ok: true, judge: parsed, raw: String(content || "").slice(0, 600) };
+}
+
+function dimBucket() {
+  return { yes: 0, no: 0, unclear: 0, n_a: 0, rate: null };
+}
+
+function tallyDimension(bucket, value) {
+  var v = String(value || "unclear").toLowerCase();
+  if (v === "yes") bucket.yes += 1;
+  else if (v === "no") bucket.no += 1;
+  else if (v === "n/a" || v === "na") bucket.n_a += 1;
+  else bucket.unclear += 1;
+}
+
+function finalizeDimensionRate(bucket) {
+  var den = bucket.yes + bucket.no;
+  bucket.rate = den ? Math.round((bucket.yes / den) * 1000) / 1000 : null;
+  return bucket;
+}
+
+function humanSignalForCalibration(human) {
+  var h = String(human || "").toLowerCase();
+  if (!h) return "";
+  if (/approve|in talks|in sequence|in conversation/.test(h)) return "approve_like";
+  if (/^edit\b|rewrit/.test(h)) return "edit_like";
+  return "";
+}
+
+/** Build scoreboard metrics. The judge is the scorer — humans only calibrate a ~10% sample. */
+function buildJudgeScoreboard(outcomes) {
+  var looks = 0;
+  var needs = 0;
+  var errors = 0;
+  var dims = {
+    decision_ok: dimBucket(),
+    legaltech_ok: dimBucket(),
+    why_faithful: dimBucket(),
+    draft_ok: dimBucket()
+  };
+  var labeled = [];
+  var i;
+  for (i = 0; i < outcomes.length; i++) {
+    var o = outcomes[i];
+    if (!o || !o.ok) {
+      errors += 1;
+      continue;
+    }
+    if (o.verdict === "looks right") looks += 1;
+    else needs += 1;
+    tallyDimension(dims.decision_ok, o.decision_ok);
+    tallyDimension(dims.legaltech_ok, o.legaltech_ok);
+    tallyDimension(dims.why_faithful, o.why_faithful);
+    tallyDimension(dims.draft_ok, o.draft_ok);
+    var signal = humanSignalForCalibration(o.human);
+    if (signal) {
+      labeled.push({
+        case_id: o.case_id,
+        company_name: o.company_name,
+        agent_decision: o.agent_decision || "",
+        human: o.human || "",
+        human_signal: signal,
+        verdict: o.verdict
+      });
+    }
+  }
+  Object.keys(dims).forEach(function (k) {
+    finalizeDimensionRate(dims[k]);
+  });
+  var scored = looks + needs;
+  var passRate = scored ? Math.round((looks / scored) * 1000) / 1000 : null;
+  // ~10% of partner-touched cases (min 1 when any exist, max 5 per batch).
+  var sampleTarget = labeled.length ? Math.min(5, Math.max(1, Math.ceil(labeled.length * 0.1))) : 0;
+  var samples = labeled.slice(0, sampleTarget).map(function (row) {
+    var expectPass = row.human_signal === "approve_like";
+    var judgePass = row.verdict === "looks right";
+    return {
+      case_id: row.case_id,
+      company_name: row.company_name,
+      agent_decision: row.agent_decision,
+      human: row.human,
+      human_signal: row.human_signal,
+      verdict: row.verdict,
+      agree: expectPass === judgePass
+    };
+  });
+  var agreeN = 0;
+  samples.forEach(function (s) {
+    if (s.agree) agreeN += 1;
+  });
+  return {
+    judged: outcomes.length,
+    scored: scored,
+    looks_right: looks,
+    needs_attention: needs,
+    errors: errors,
+    pass_rate: passRate,
+    dimensions: dims,
+    calibration: {
+      eligible: labeled.length,
+      sample_size: samples.length,
+      agreement_rate: samples.length ? Math.round((agreeN / samples.length) * 1000) / 1000 : null,
+      samples: samples
+    }
+  };
+}
+
+async function runJudgeBatch(env, opts) {
+  opts = opts || {};
+  if (!env.DB) return { ok: false, detail: "store_missing" };
+  var extras = (await kvGet(env, "extras")) || { events: [] };
+  var results = (await kvGet(env, "results")) || {};
+  var rows = collectScoredCasesForJudge(extras, results, opts.limit);
+  var outcomes = [];
+  var i;
+  for (i = 0; i < rows.length; i++) {
+    var row = rows[i];
+    try {
+      var judged = await judgeOneScoredCase(env, row);
+      if (!judged.ok) {
+        outcomes.push({
+          case_id: row.case_id,
+          company_name: row.company_name,
+          domain: row.domain,
+          agent_decision: (row.fields && row.fields.decision) || "",
+          human: row.human || "",
+          ok: false,
+          detail: judged.detail || "judge_failed"
+        });
+        continue;
+      }
+      var j = judged.judge;
+      outcomes.push({
+        case_id: row.case_id,
+        company_name: row.company_name,
+        domain: row.domain,
+        agent_decision: (row.fields && row.fields.decision) || "",
+        human: row.human || "",
+        ok: true,
+        verdict: j.verdict,
+        decision_ok: j.decision_ok,
+        legaltech_ok: j.legaltech_ok,
+        why_faithful: j.why_faithful,
+        draft_ok: j.draft_ok,
+        reason: String(j.reason || "").slice(0, 280)
+      });
+      try {
+        await env.DB.prepare(
+          "INSERT INTO audit (created_at, case_id, company_name, agent_decision, human_action, detail) VALUES (?, ?, ?, ?, ?, ?)"
+        )
+          .bind(
+            new Date().toISOString(),
+            String(row.case_id || "").slice(0, 64),
+            String(row.company_name || "").slice(0, 200),
+            "judge/" + j.verdict,
+            "llm_judge",
+            String(j.reason || "").slice(0, 500)
+          )
+          .run();
+      } catch (auditErr) {
+        /* keep batch going */
+      }
+    } catch (e) {
+      outcomes.push({
+        case_id: row.case_id,
+        company_name: row.company_name,
+        ok: false,
+        detail: String((e && e.message) || e)
+      });
+    }
+  }
+  var board = buildJudgeScoreboard(outcomes);
+  var summary = {
+    ok: true,
+    at: new Date().toISOString(),
+    source: opts.source || "manual",
+    judged: board.judged,
+    scored: board.scored,
+    looks_right: board.looks_right,
+    needs_attention: board.needs_attention,
+    errors: board.errors,
+    pass_rate: board.pass_rate,
+    dimensions: board.dimensions,
+    calibration: board.calibration,
+    outcomes: outcomes
+  };
+  await kvPut(env, "judge_status", summary);
+  try {
+    var hist = (await kvGet(env, "judge_history")) || { runs: [] };
+    if (!Array.isArray(hist.runs)) hist.runs = [];
+    hist.runs.unshift({
+      at: summary.at,
+      source: summary.source,
+      scored: summary.scored,
+      pass_rate: summary.pass_rate,
+      looks_right: summary.looks_right,
+      needs_attention: summary.needs_attention,
+      errors: summary.errors,
+      dimensions: summary.dimensions,
+      calibration: {
+        sample_size: summary.calibration.sample_size,
+        agreement_rate: summary.calibration.agreement_rate
+      }
+    });
+    hist.runs = hist.runs.slice(0, 12);
+    await kvPut(env, "judge_history", hist);
+  } catch (histErr) {
+    /* non-blocking */
+  }
+  return summary;
+}
+
+async function handleJudgeBatchRequest(request, env, cors) {
+  if (!env.DB) return storeMissing(cors);
+  var limit = 25;
+  try {
+    if (request.method === "POST") {
+      var body = await request.json().catch(function () {
+        return null;
+      });
+      if (body && body.limit != null) limit = body.limit;
+    } else {
+      var url = new URL(request.url);
+      if (url.searchParams.get("limit")) limit = url.searchParams.get("limit");
+    }
+  } catch (e) {
+    /* default */
+  }
+  var summary = await runJudgeBatch(env, { limit: limit, source: "manual" });
   return jsonResponse(summary, summary.ok ? 200 : 500, cors);
 }
 
@@ -5734,7 +6234,7 @@ async function callAnthropicStoryEntity(env, title, text, url) {
         "anthropic-version": "2023-06-01"
       },
       body: JSON.stringify({
-        model: "claude-sonnet-4-5",
+        model: ANTHROPIC_LIVE_MODEL,
         max_tokens: 400,
         system: [
           "You extract the outreach target company from a funding or hiring news story.",
@@ -5962,7 +6462,7 @@ var NON_LEGALTECH_BRANDS = {
   linkedin: 1, crunchbase: 1, pitchbook: 1, twitter: 1, docusign: 1, intuit: 1,
   quickbooks: 1, xero: 1, netsuite: 1, segment: 1, amplitude: 1, github: 1,
   gitlab: 1, figma: 1, canva: 1, airtable: 1, monday: 1, asana: 1, jira: 1,
-  zoominfo: 1, clearbit: 1, sendbird: 1, auth0: 1, snowflake: 1,
+  zoominfo: 1, clearbit: 1, sendbird: 1, auth0: 1,
   kalshi: 1, polymarket: 1, draftkings: 1, fanduel: 1, xapien: 1
 };
 
@@ -6508,6 +7008,8 @@ function extractCompaniesFromStory(title, text, url) {
     /\b([A-Za-z][A-Za-z0-9&.-]{1,32}(?:\s+[A-Za-z0-9][A-Za-z0-9&.-]{0,32}){0,2})\s+(?:has\s+|have\s+)?(?:raises|raised|announces|announced|secures|secured|closes|closed|hires|hired|names|named|appoints|appointed|lands|landed|acquires|acquired|unveiled|released)\b/gi,
     /\b([A-Z][A-Za-z0-9&.-]{1,32}(?:\s+[A-Z][A-Za-z0-9&.-]{1,32}){0,2})\s*,\s+(?:a|an|the)\b[^.]{0,140}?\b(?:raises|raised|announces|announced|secures|secured|hires|hired|names|named|appoints|appointed)\b/gi,
     /\b([A-Z][A-Za-z0-9&.-]{1,32}(?:\s+[A-Z][A-Za-z0-9&.-]{1,32}){0,2})\s+\$\s?\d/g,
+    // "Clio Ventures Invests in Litigation Intelligence Startup Litem"
+    /\binvests?\s+in\b[^.!?]{0,80}?\bstartup\s+([A-Za-z][A-Za-z0-9&.-]{1,40})\b/gi,
     /\b(?:joined|joins|joining)\s+([A-Za-z][A-Za-z0-9&.-]{2,40})\s+as\b/gi,
     /\bchez\s+([A-Za-z][A-Za-z0-9&.-]{2,40})\b/gi,
     /\b(?:CRO|CEO|CFO|COO|VP Sales|Head of Sales|Chief Revenue Officer)\s+(?:of|at)\s+([A-Za-z][A-Za-z0-9&.-]{2,40})\b/gi
@@ -6549,6 +7051,7 @@ function extractCompanyFromExa(title, text, url) {
     // "We're Backing Crosby…" / VC post about a portfolio company
     /\b(?:we(?:'re| are)?\s+)?(?:backing|backs|backed)\s+([A-Z][A-Za-z0-9&.-]{1,40})\b/i,
     /\b(?:leading|co-leading|coleading)\s+([A-Z][A-Za-z0-9&.-]{1,40})(?:['’]s)?\s+(?:\$|Series|seed|growth|funding)/i,
+    /\binvest(?:ing|ed|s)?\s+in\b[^.!?]{0,80}?\bstartup\s+([A-Z][A-Za-z0-9&.-]{1,40})\b/i,
     /\binvest(?:ing|ed|s)?\s+in\s+([A-Z][A-Za-z0-9&.-]{1,40})\b/i,
     /\bportfolio\s+compan(?:y|ies)\s+([A-Z][A-Za-z0-9&.-]{1,40})\b/i,
     // "The deal pushes Xapien's total equity funding past $73 million"
@@ -6885,28 +7388,18 @@ async function runExaIngest(env, source) {
       });
       return;
     }
-    var admission = await verifyCompanyAdmission(
-      env,
-      gatedName,
-      ident.domain || checked.domain || "",
-      r.title,
-      r.text
-    );
-    if (!admission.ok) {
-      skipped += 1;
-      skipReasons.push({
-        title: String(r.title || "").slice(0, 80),
-        url: url,
-        publishedDate: String(r.publishedDate || ""),
-        reason: admission.reason || "not_verified",
-        company_name: admission.company_name || gatedName
-      });
-      return;
+    // Cheap domain hint only — no Exa yet. Attach / cap / signal gates first
+    // so already-queued companies do not burn admission credits every ingest.
+    var domainHint = normalizeHost(ident.domain || checked.domain || "");
+    if (!domainHint || !domainBelongsToCompany(gatedName, domainHint)) {
+      var beside = domainBesideCompanyName(gatedName, String(r.title || "") + "\n" + String(r.text || ""));
+      if (beside && domainBelongsToCompany(gatedName, beside)) domainHint = beside;
     }
-    gatedName = admission.company_name;
-    var domain = admission.domain;
-    var domainUnconfirmed = false;
-    var existing = findQueuedEvent(extras, gatedName, domain, url, sharedStory);
+    if (!domainHint) {
+      var knownHint = knownSubjectDomainWorker(gatedName);
+      if (knownHint && domainBelongsToCompany(gatedName, knownHint)) domainHint = knownHint;
+    }
+    var existing = findQueuedEvent(extras, gatedName, domainHint, url, sharedStory);
     if (existing) {
       var existingFresh = assessExaEventFreshness(existing.event_date, now);
       if (!existingFresh.ok && String(existing.case_id || "").indexOf("CE-LX-") === 0) {
@@ -6951,6 +7444,34 @@ async function runExaIngest(env, source) {
       });
       return;
     }
+    var admission = await verifyCompanyAdmission(
+      env,
+      gatedName,
+      domainHint || ident.domain || checked.domain || "",
+      r.title,
+      r.text
+    );
+    if (!admission.ok) {
+      skipped += 1;
+      skipReasons.push({
+        title: String(r.title || "").slice(0, 80),
+        url: url,
+        publishedDate: String(r.publishedDate || ""),
+        reason: admission.reason || "not_verified",
+        company_name: admission.company_name || gatedName
+      });
+      return;
+    }
+    gatedName = admission.company_name;
+    var domain = admission.domain;
+    var domainUnconfirmed = false;
+    // Re-check after admission domain resolves — may match a queued row the hint missed.
+    existing = findQueuedEvent(extras, gatedName, domain, url, sharedStory);
+    if (existing) {
+      attachStoryToEvent(existing, r);
+      attached += 1;
+      return;
+    }
     var slug = slugifyTokenWorker(gatedName).toUpperCase().replace(/-/g, "").slice(0, 10) || "X";
     var stamp = Date.now().toString(36) + added;
     var caseId = "CE-LX-" + slug + "-" + stamp;
@@ -6958,7 +7479,7 @@ async function runExaIngest(env, source) {
     var contactId = "CT-LX-" + slug + "-" + stamp;
     var eventType = ownSignal.kind;
     var summary = summaryFromOwnSignal(gatedName, ownSignal);
-    var note = "live_exa_refresh; legaltech_web_vetted; verified_company_kind_legaltech; verified_company_site_linkedin_hunter";
+    var note = "live_exa_refresh; legaltech_web_vetted; verified_company_kind_legaltech; verified_company_site";
     var ev = {
       case_id: caseId,
       company_id: companyId,
@@ -6976,7 +7497,7 @@ async function runExaIngest(env, source) {
       vc_pe_backed: "yes",
       ta_headcount: null,
       entity_note: note,
-      linkedin_url: admission.linkedin_url,
+      linkedin_url: admission.linkedin_url || "",
       live_exa: true,
       added_at: now.toISOString(),
       unseen: true
@@ -6997,32 +7518,47 @@ async function runExaIngest(env, source) {
         vc_pe_backed: "yes",
         ta_headcount: null,
         status: "no_prior_contact",
-        notes: "The company website was read and it sells legal software. LinkedIn company page and a Hunter contact were confirmed before this company was queued",
-        linkedin_url: admission.linkedin_url
+        notes:
+          "The company website was read and it sells legal software. Hunter and LinkedIn contacts are filled on Run or Rerun research.",
+        linkedin_url: admission.linkedin_url || ""
       },
       "company_id"
     );
-    (admission.people || []).forEach(function (person, idx) {
-      var pocId = contactId + "-" + idx;
-      extras.contacts.push({
-        contact_id: pocId,
-        company_id: companyId,
-        first_name: person.first_name || "",
-        last_name: person.last_name || "",
-        title: person.title || "",
-        email: person.email || "",
-        employment_confirmed: "hunter",
-        linkedin_url: person.linkedin || ""
+    if ((admission.people || []).length) {
+      (admission.people || []).forEach(function (person, idx) {
+        var pocId = contactId + "-" + idx;
+        extras.contacts.push({
+          contact_id: pocId,
+          company_id: companyId,
+          first_name: person.first_name || "",
+          last_name: person.last_name || "",
+          title: person.title || "",
+          email: person.email || "",
+          employment_confirmed: "hunter",
+          linkedin_url: person.linkedin || ""
+        });
+        extras.employment.push({ company_id: companyId, contact_id: pocId, works_at_company: true });
       });
-      extras.employment.push({ company_id: companyId, contact_id: pocId, works_at_company: true });
-    });
+    } else {
+      extras.contacts.push({
+        contact_id: contactId,
+        company_id: companyId,
+        first_name: "",
+        last_name: "",
+        title: "",
+        email: "",
+        employment_confirmed: "no",
+        linkedin_url: ""
+      });
+      extras.employment.push({ company_id: companyId, contact_id: contactId, works_at_company: false });
+    }
     extras.statuses.push({
       company_name: gatedName,
       domain: domain,
       status: "no_prior_contact",
       last_interaction_date: "",
       partner_id: "partner_c",
-      notes: "Scheduled Exa ingest; company kind, website, LinkedIn page, and Hunter contact confirmed"
+      notes: "Scheduled Exa ingest; legaltech and website confirmed; contacts via Run or Rerun"
     });
     newCaseIds.push(caseId);
     added += 1;
@@ -8430,6 +8966,7 @@ export default {
   async scheduled(event, env, ctx) {
     var cron = String((event && event.cron) || "");
     // Existing Exa ingest windows (9am / 8pm Eastern as UTC).
+    // runExaIngest already drains auto-analyze — do not start a second drain here.
     if (cron === "0 13 * * *" || cron === "0 0 * * *" || !cron) {
       ctx.waitUntil(
         runExaIngest(env, "cron").catch(function (e) {
@@ -8437,8 +8974,8 @@ export default {
         })
       );
     }
-    // Hourly check: confirm each company is legaltech before it can be scored or shown.
-    if (cron === "15 * * * *" || cron === "0 13 * * *" || cron === "0 0 * * *" || !cron) {
+    // Hourly backlog scoring only (:15). Ingest windows score inside runExaIngest.
+    if (cron === "15 * * * *") {
       ctx.waitUntil(
         drainPendingAutoAnalyze(env, { limit: 4, maxRounds: 1 }).catch(function (e) {
           console.log("legaltech_vet_cron_failed", String((e && e.message) || e));
@@ -8485,13 +9022,14 @@ export default {
           store: env.DB ? "d1" : "missing",
           auto_analyze: "offline-on-ingest+cron+/v1/auto-analyze-only",
           exa_ingest: "cron 9am+8pm GMT-4",
-          story_extract: "company-facts-on-add",
+          story_extract: "legaltech-site-then-queue",
           sequence_dispatch: "hourly :15 + after ingest; dry-run until Graph+unlock",
           graph_mail: graphSecretsReady(env) ? "configured" : "missing",
           live_send_unlock: liveSendUnlocked(env) ? "true" : "false",
           routes: [
             "/v1/messages",
             "/v1/auto-analyze",
+            "/v1/judge-batch",
             "/v1/exa-ingest",
             "/v1/verify-company",
             "/v1/repair-entities",
@@ -8562,6 +9100,14 @@ export default {
       }
       if (hunterGithubOrigin(origin)) return githubIoPublicBlocked(cors, "Auto-analyze");
       return handleAutoAnalyzeRequest(request, env, cors);
+    }
+
+    if (path === "/v1/judge-batch") {
+      if (request.method !== "POST" && request.method !== "GET") {
+        return jsonResponse({ error: "Use GET or POST /v1/judge-batch" }, 405, cors);
+      }
+      if (hunterGithubOrigin(origin)) return githubIoPublicBlocked(cors, "Judge batch");
+      return handleJudgeBatchRequest(request, env, cors);
     }
 
     if (path === "/v1/sequence-dispatch") {

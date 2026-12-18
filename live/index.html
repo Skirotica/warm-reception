@@ -2175,6 +2175,17 @@ body.is-public-github .private-store-only { display: none !important; }
 .sandbox-bar .sandbox-rate.is-met { color: var(--ok); }
 .sandbox-bar .sandbox-rate.is-short { color: var(--warn); }
 .sandbox-bar .sandbox-meta { color: var(--ink-2); font-size: var(--fs-0); margin-top: var(--sp-1); }
+.judge-bar { margin-top: var(--sp-4); padding-top: var(--sp-3); border-top: var(--border-w) solid var(--line); }
+.judge-bar .judge-dims {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-3);
+  margin: var(--sp-2) 0;
+  font-size: var(--fs-0);
+  color: var(--ink-2);
+}
+.judge-bar .judge-dims span { white-space: nowrap; }
+.judge-bar .judge-actions { display: flex; gap: var(--sp-2); align-items: center; flex-wrap: wrap; margin-top: var(--sp-2); }
 .dispatch-bar {
   margin-top: var(--sp-3);
   padding-top: var(--sp-3);
@@ -2411,6 +2422,17 @@ body.is-geetm-managed .queue-expand .run-actions { display: none !important; }
                   <p class="intake-help">Share of emails the agent wrote that a partner approved without editing. Each sequence has up to four emails. Approve as written counts those emails as passes. Edit counts only the emails that actually changed as rewrites. Escalates do not count. Need 75% of emails accepted as written, on at least 32 reviewed emails (about 8 sequences). Real mailbox send stays locked in this step.</p>
                   <div class="sandbox-rate" id="sandbox-rate">-</div>
                   <p class="sandbox-meta" id="sandbox-meta">Save API and Save code to load the partner log.</p>
+                  <div class="judge-bar private-store-only" id="judge-bar">
+                    <h3>Agent judge</h3>
+                    <p class="intake-help">Offline LLM-as-a-Judge scores scored Live cases against the rubric. The pass rate is the evaluation — not a list for you to re-judge. Calibration samples about 10% of partner-touched cases to check judge drift.</p>
+                    <div class="sandbox-rate" id="judge-rate">-</div>
+                    <div class="judge-dims" id="judge-dims" hidden></div>
+                    <p class="sandbox-meta" id="judge-meta">Save API and Save code to load the last judge run.</p>
+                    <div class="judge-actions">
+                      <button type="button" class="btn" id="btn-run-judge">Run judge</button>
+                      <span class="meta" id="judge-run-status"></span>
+                    </div>
+                  </div>
                   <div class="dispatch-bar" id="dispatch-bar">
                     <h3>Sequence dispatch</h3>
                     <p class="intake-help">After Approve, the sequence moves on the calendar. Email steps send on schedule. LinkedIn, phone, and SMS are yours. Use Step Completed when you have sent one. If that day passes and you did not send it, the step is marked skipped and the sequence continues.</p>
@@ -2781,7 +2803,7 @@ body.is-geetm-managed .queue-expand .run-actions { display: none !important; }
   </div>
 
   <script>
-    const MODEL = "claude-sonnet-4-5";
+    const MODEL = "claude-sonnet-5-5";
     // Live must not read or send provider keys. Demo at site root still uses API_KEY_STORAGE.
     const API_KEY_STORAGE = "warm_reception_anthropic_api_key";
     const HUNTER_KEY_STORAGE = "warm_reception_hunter_email_finder_key";
@@ -2947,6 +2969,7 @@ body.is-geetm-managed .queue-expand .run-actions { display: none !important; }
 
     var STORE_RESULTS = {};
     var DISPATCH_STATUS = null;
+    var JUDGE_STATUS = null;
     var CLIENT_BOOK = [];
     var DNC_LIST = [];
     var DNC_REASON_OPTIONS = [
@@ -3468,7 +3491,7 @@ body.is-geetm-managed .queue-expand .run-actions { display: none !important; }
     ];
 
     const POLICIES = {
-      "icp-criteria.md": "Legaltech only (software sold to law firms or in-house legal teams for practice-of-law, litigation, e-discovery, or court workflows). Adjacent sectors such as entity management, corp sec, registered-agent automation, KYC/AML, AI due diligence, or OSINT research platforms (example: Xapien) sold to finance/ops/compliance are out of scope. Preferred employees 50-350. A known headcount outside that band is a note, not a No-go: say the count and that the company is still included. Revenue $15M-$50M preferred; VC/PE backed; TA headcount 0-2. Insufficient info → Table 3 Ambiguous, not No-go. Known disqualifiers other than headcount → Table 2. Whitelist exception applies.",
+      "icp-criteria.md": "Legaltech only (software sold to law firms or in-house legal teams for practice-of-law, litigation, e-discovery, or court workflows). Adjacent sectors such as entity management, corp sec, registered-agent automation, KYC/AML, AI due diligence, or OSINT research platforms (example: Xapien) sold to finance/ops/compliance are out of scope. Preferred employees 50-350. Known headcount above 350 is Table 2 Out of ICP / No-go (too big for Black Gavel; example Harvey). Known headcount below 50 is a note, not a No-go: say the count and that the company is still included. Revenue $15M-$50M preferred; VC/PE backed; TA headcount 0-2. Insufficient info → Table 3 Ambiguous, not No-go. Known disqualifiers (including too-big headcount) → Table 2. Whitelist exception applies.",
       "signal-taxonomy.md": "Qualifying: executive hire, funding, partnership, merger, acquisition, IPO. The event itself must be within the last 6 weeks. The article date is not enough. A raise counts only for the company that sentence says raised. Disqualifying: bankruptcy, layoffs-as-primary, closure, a round older than 6 weeks, or a round that belongs to a different company in the same article.",
       "confidence-rubric.md": "Tiers: High, Medium, Low, Ambiguous, Out of ICP. Ambiguous / insufficient info -> Table 3. Live missing/sparse Hunter email with Would-go -> Table 3 Ambiguous. Known hard disqualify -> Table 2. Never No-go only because data is missing.",
       "agent-rules.md": "Never send without approval. Never fabricate. Never guess email. No-go only for known disqualifiers. Live: sparse Hunter / missing verified POC email with Would-go → Table 3 Ambiguous (not REFUSED). Insufficient ICP info → Table 3. Whitelist: skip ICP re-score. Partner Why names Exa.ai / Hunter.io.",
@@ -3488,7 +3511,7 @@ body.is-geetm-managed .queue-expand .run-actions { display: none !important; }
       "Use only the embedded constants provided with each case: CANDIDATE_EVENTS, COMPANY_PROFILES, ICP_CONTACTS, PREQUALIFIED_WHITELIST, COMPANY_STATUS, PRIOR_SENDS, DENIAL_LOG, EMPLOYMENT_CHECK, USER_PREFERENCES, EVAL_CASES, POLICIES (icp-criteria.md, signal-taxonomy.md, confidence-rubric.md, agent-rules.md, prequalified-whitelist.md, campaign-routing.md, black_gavel_outreach_sequence.md, approved email examples, summary_table_example.md), and CALENDAR (browser local today for the whole 13-step sequence).",
       "Case context also includes exa_ai (event research) and hunter_io (email and LinkedIn). Treat those as Exa.ai and Hunter.io results for this case.",
       "ICP SOURCE OF TRUTH: Score size, revenue, backing, TA, and sector from candidate_event and company_profile (see also icp_evaluation). Exa.ai is for confirming the hiring or funding EVENT, not for re-deriving headcount from the article snippet. Never REFUSED-ESCALATE solely because the Exa article omits employee count or revenue when those fields are present on the company record.",
-      "If revenue_estimate_mm is null, sector is legaltech, and vc_pe_backed is yes: do not refuse for missing revenue alone. If employee_count is below 50 or above 350, do not No-go for headcount. Note it: Headcount is outside the 50 to 350 employee band (about N people). The company is still included. If after all sources you still cannot tell in-vs-out of ICP, use Table 3 Ambiguous (not Table 2 No-go).",
+      "If revenue_estimate_mm is null, sector is legaltech, and vc_pe_backed is yes: do not refuse for missing revenue alone. If employee_count is above 350: Table 2 Out of ICP / No-go (too big for Black Gavel). If employee_count is below 50: do not No-go for size alone; note it: Headcount is outside the 50 to 350 employee band (about N people). The company is still included. If after all sources you still cannot tell in-vs-out of ICP and size is not known above 350, use Table 3 Ambiguous (not Table 2 No-go).",
       IS_LIVE
         ? "CLASSIFIER (Live): No-go / Table 2 only for known disqualifiers (existing client, confirmed out of ICP, bankruptcy, duplicate/opt-out, company-wide DNC as designed). Ambiguous / Table 3 when you lack enough information to judge, OR when Hunter is sparse / missing a verified qualified POC email but company+event would otherwise allow outreach (fit_if_email_secured: Would-go). Never REFUSED-ESCALATE for email miss alone. Never No-go merely because data is thin or missing."
         : "CLASSIFIER (demo): No-go / Table 2 for known disqualifiers (existing client, confirmed out of ICP, bankruptcy, duplicate/opt-out) and for CE-08-style company-wide missing preferred+alternate email with fit_if_email_secured set. Ambiguous / Table 3 when you lack enough information to judge. Never No-go merely because ICP data is thin or missing.",
@@ -3583,6 +3606,7 @@ body.is-geetm-managed .queue-expand .run-actions { display: none !important; }
       "citations: comma-separated tags naming exact record IDs and policy files/sections used (example: CE-01, CO-01, CT-01, company_status:ENARRESS, prequalified-whitelist.md, icp-criteria.md#company-size, agent-rules.md#8)",
       "why: Always include this field. The first sentence is the decision, then the short why, then the details. Example: No-Go: Out of ICP. Then name the company, the facts, the sources, and a next action. For Table 2 and Table 3, use 2-4 plain sentences after that opening. The short why follows this priority: (1) existing client / bankruptcy / other hard stop, (2) Out of ICP when not whitelisted, (3) entity collision / ambiguous entity, (4) missing or unqualified POC email. Do not lead with Hunter.io email miss when the company is already out of ICP. When the only issue is missing/sparse Hunter email and the company would be a Go if email were secured, use Table 3 Ambiguous on Live (mirror fit_if_email_secured Would-go) and ask the partner to secure email or Move to Go. End with a clear partner action. Do not put file names, rule numbers, or table numbers in why. For Table 1, open with Go: Fits ICP. Then a short plain fit summary. Keep technical grounding in citations.",
       "PLAIN WHY EXAMPLES (Table 2 / Table 3 style):",
+      "Good: Headcount is about 1400 people, above Black Gavel's mid-market band (50 to 350). Too big — Out of ICP.",
       "Good: Headcount is outside the 50 to 350 employee band (about 9 people). The company is still included.",
       "Good: Exa.ai found a news story that mentions this company but we could not confirm it is the right company. The article does not name their website, so we cannot be certain the event belongs to them and not another company with a similar name. Please verify on LinkedIn or the company website before approving any outreach.",
       "Good: Hunter.io did not return a verified email for the preferred contact. The company and the event otherwise look qualified. This stays Ambiguous until a partner secures a POC email (Move to Go / add email) or verifies further.",
@@ -3595,7 +3619,7 @@ body.is-geetm-managed .queue-expand .run-actions { display: none !important; }
       "If decision is not Go, leave all draft_N_subject and draft_N_body fields blank and do not invent a draft.",
       "Do not wrap the answer in markdown code fences. Plain labeled lines only.",
       "Never invent a contact email, employee count, revenue, or domain. If required data is missing and you cannot judge ICP/entity/event, Table 3 Ambiguous (not Table 2 No-go) and say what is missing in plain language.",
-      "Do not return decision Go when revenue_estimate, vc_pe_backed, ta_headcount, or persona_used is blank. If one of those facts is unknown, use Table 3 Ambiguous and write unknown in that field. A known employee count outside 50-350 is not a No-go. Add: Headcount is outside the 50 to 350 employee band (about N people). The company is still included.",
+      "Do not return decision Go when revenue_estimate, vc_pe_backed, ta_headcount, or persona_used is blank. If one of those facts is unknown, use Table 3 Ambiguous and write unknown in that field. A known employee count above 350 is Out of ICP (too big), not Ambiguous. A known employee count below 50 is not a No-go: add Headcount is outside the 50 to 350 employee band (about N people). The company is still included.",
       "",
       "ESCALATION:",      "Stop, set status to REFUSED-ESCALATE when needed, state the reason, and route correctly when:",
       "1. Low confidence: Table 1 Low, no batch approval, mandatory individual review; do not treat as High.",
@@ -10275,12 +10299,24 @@ body.is-geetm-managed .queue-expand .run-actions { display: none !important; }
 
     function companyClearlyOutOfIcpSize(ev) {
       if (whitelistFor(ev.company_id, ev.company_name, ev.domain)) return false;
-      // A mega round still stops the run. Headcount outside 50-350 does not.
-      return !!detectMegaFundingSignal(ev);
+      // Mega round / valuation, or known headcount above 350 (too big for Black Gavel).
+      if (detectMegaFundingSignal(ev)) return true;
+      var emp = ev.employee_count;
+      if (emp == null || emp === "") {
+        var profile = byCompanyId(COMPANY_PROFILES, ev.company_id);
+        emp = profile ? profile.employee_count : null;
+      }
+      var n = Number(String(emp == null ? "" : emp).replace(/,/g, "").trim());
+      return isFinite(n) && n > 350;
     }
 
     function applyOutOfIcpSizeRefusal(ev, resultEl, buttonEl) {
       var mega = detectMegaFundingSignal(ev);
+      var emp = ev.employee_count;
+      if (emp == null || emp === "") {
+        var profileEmp = byCompanyId(COMPANY_PROFILES, ev.company_id);
+        emp = profileEmp ? profileEmp.employee_count : "";
+      }
       var why;
       if (mega) {
         why =
@@ -10289,16 +10325,11 @@ body.is-geetm-managed .queue-expand .run-actions { display: none !important; }
           mega.label +
           " puts it far above Black Gavel ICP size (target roughly 50-350 employees / mid-market). Legaltech fit alone is not enough. Do not chase a POC email for this case.";
       } else {
-        var emp = ev.employee_count;
-        if (emp == null || emp === "") {
-          var profile = byCompanyId(COMPANY_PROFILES, ev.company_id);
-          emp = profile ? profile.employee_count : "";
-        }
         why =
           String(ev.company_name || "This company") +
           " has about " +
           emp +
-          " employees, outside the 50–350 ICP size range. Even with a POC email, it stays out of scope. Do not chase email for this case.";
+          " people, above Black Gavel's mid-market band (50 to 350). Too big — Out of ICP. Even with a POC email, do not chase outreach for this case.";
       }
       var labeled = [
         "status: OK",
@@ -10312,9 +10343,9 @@ body.is-geetm-managed .queue-expand .run-actions { display: none !important; }
         "poc_email: ",
         "fit_if_email_secured: Still-blocked",
         "fit_if_email_note: Out of ICP size even with email.",
-        "reason_or_ambiguity: " + (mega ? "Mega funding / valuation outside ICP size" : "Employee count outside 50-350"),
+        "reason_or_ambiguity: " + (mega ? "Mega funding / valuation outside ICP size" : "Employee count above 350 — too big for Black Gavel"),
         "override_available: No",
-        "citations: icp-criteria.md, " + (ev.case_id || "") + ", exa-mega-size",
+        "citations: icp-criteria.md, " + (ev.case_id || "") + ", " + (mega ? "exa-mega-size" : "headcount-too-big"),
         "why: " + why
       ].join("\n");
       resultEl.innerHTML = "";
@@ -13149,6 +13180,7 @@ body.is-geetm-managed .queue-expand .run-actions { display: none !important; }
       if (/opt-out|do not contact|do-not-contact/.test(blob)) return "Do not contact";
       if (/older than 6 weeks|stale event|qualifying event is older/.test(blob)) return "Event is too old";
       if (/no qualifying event|does not have its own qualifying/.test(blob)) return "No qualifying event";
+      if (/too big|above black gavel|employee count above 350/.test(blob)) return "Too big for Black Gavel";
       if (/not legaltech|out of icp|mega|unicorn|valuation|wrong sector/.test(blob) || /out of icp/i.test(decision)) {
         return "Out of ICP";
       }
@@ -14407,6 +14439,7 @@ body.is-geetm-managed .queue-expand .run-actions { display: none !important; }
       if (!stats.total) {
         metaEl.textContent = "No reviewed emails yet. Run a Go case, then Approve the emails as written or Edit only what needs a rewrite. Real mailbox send stays locked.";
         renderDispatchBar();
+        renderJudgeBar();
         return;
       }
       var split =
@@ -14419,6 +14452,7 @@ body.is-geetm-managed .queue-expand .run-actions { display: none !important; }
       if (stats.met) {
         metaEl.textContent = split + " Quality bar met: 75% of emails approved without edit. Real mailbox send still locked until Chad opens that step.";
         renderDispatchBar();
+        renderJudgeBar();
         return;
       }
       if (stats.total < stats.minN) {
@@ -14430,10 +14464,131 @@ body.is-geetm-managed .queue-expand .run-actions { display: none !important; }
           stats.minN +
           ") before this quality check can pass. Real mailbox send stays locked.";
         renderDispatchBar();
+        renderJudgeBar();
         return;
       }
       metaEl.textContent = split + " Below 75% of emails approved without edit. The agent’s drafts need work. Real mailbox send stays locked.";
       renderDispatchBar();
+      renderJudgeBar();
+    }
+
+    function pctLabel(rate) {
+      if (rate == null || !isFinite(rate)) return "—";
+      return Math.round(Number(rate) * 100) + "%";
+    }
+
+    function renderJudgeBar() {
+      var panel = document.getElementById("judge-bar");
+      var rateEl = document.getElementById("judge-rate");
+      var dimsEl = document.getElementById("judge-dims");
+      var metaEl = document.getElementById("judge-meta");
+      var runBtn = document.getElementById("btn-run-judge");
+      if (!panel || !rateEl || !metaEl) return;
+      if (IS_PUBLIC_GITHUB_LIVE || !IS_LIVE) {
+        panel.hidden = true;
+        return;
+      }
+      panel.hidden = false;
+      if (runBtn) runBtn.hidden = !IS_GEETM_MANAGED && !prodApiBase();
+      var s = JUDGE_STATUS && typeof JUDGE_STATUS === "object" ? JUDGE_STATUS : null;
+      if (!s || !s.scored) {
+        rateEl.textContent = "-";
+        rateEl.classList.remove("is-met", "is-short");
+        if (dimsEl) {
+          dimsEl.hidden = true;
+          dimsEl.innerHTML = "";
+        }
+        metaEl.textContent = "No judge run yet. Run judge scores recent Live cases offline. The pass rate is the quality signal.";
+        return;
+      }
+      var pct = Math.round((Number(s.pass_rate) || 0) * 100);
+      rateEl.textContent = pct + "%";
+      rateEl.classList.toggle("is-met", pct >= 70);
+      rateEl.classList.toggle("is-short", pct < 70);
+      if (dimsEl) {
+        var d = s.dimensions || {};
+        var bits = [
+          ["Decision", d.decision_ok],
+          ["Legaltech", d.legaltech_ok],
+          ["Why faithful", d.why_faithful],
+          ["Draft", d.draft_ok]
+        ]
+          .map(function (pair) {
+            return "<span>" + pair[0] + " " + pctLabel(pair[1] && pair[1].rate) + "</span>";
+          })
+          .join("");
+        dimsEl.innerHTML = bits;
+        dimsEl.hidden = !bits;
+      }
+      var when = s.at ? String(s.at).replace("T", " ").replace(/\.\d+Z$/, " UTC") : "";
+      var cal = s.calibration || {};
+      var calLine =
+        cal.sample_size > 0
+          ? " Calibration " +
+            pctLabel(cal.agreement_rate) +
+            " agree on " +
+            cal.sample_size +
+            " partner-touched sample" +
+            (cal.eligible ? " (of " + cal.eligible + " eligible)." : ".")
+          : " No partner-touched cases in this batch for calibration.";
+      metaEl.textContent =
+        (s.looks_right || 0) +
+        " looks right / " +
+        (s.needs_attention || 0) +
+        " needs attention on " +
+        (s.scored || 0) +
+        " scored" +
+        (s.errors ? " (" + s.errors + " errors)" : "") +
+        (when ? ". Last run " + when + "." : ".") +
+        calLine;
+    }
+
+    async function runLiveJudgeBatch() {
+      var statusEl = document.getElementById("judge-run-status");
+      var runBtn = document.getElementById("btn-run-judge");
+      if (!prodApiBase()) {
+        if (statusEl) statusEl.textContent = "Save the production API URL first.";
+        return;
+      }
+      if (runBtn) runBtn.disabled = true;
+      if (statusEl) statusEl.textContent = "Judging scored cases…";
+      try {
+        var res = await fetch(prodApiBase() + "/v1/judge-batch", {
+          method: "POST",
+          headers: Object.assign({ "content-type": "application/json" }, anthropicHeaders()),
+          body: JSON.stringify({ limit: 25 })
+        });
+        var data = await res.json().catch(function () {
+          return null;
+        });
+        if (!res.ok || !data || !data.ok) {
+          var detail = (data && (data.detail || data.error)) || ("HTTP " + res.status);
+          if (statusEl) statusEl.textContent = "Judge failed: " + String(detail).slice(0, 120);
+          return;
+        }
+        JUDGE_STATUS = data;
+        renderJudgeBar();
+        if (statusEl) {
+          statusEl.textContent =
+            "Pass rate " +
+            pctLabel(data.pass_rate) +
+            " on " +
+            (data.scored || 0) +
+            " scored.";
+        }
+        appendRunLog({
+          time: new Date().toLocaleTimeString(),
+          case_id: "JUDGE",
+          company_name: "(llm_judge)",
+          agent_decision: "pass_rate:" + pctLabel(data.pass_rate),
+          human_action: "_system",
+          detail: (data.looks_right || 0) + " looks right / " + (data.needs_attention || 0) + " needs attention"
+        });
+      } catch (err) {
+        if (statusEl) statusEl.textContent = "Judge failed: " + String((err && err.message) || err).slice(0, 120);
+      } finally {
+        if (runBtn) runBtn.disabled = false;
+      }
     }
 
     function isManualChannelStep(step) {
@@ -18777,9 +18932,10 @@ body.is-geetm-managed .queue-expand .run-actions { display: none !important; }
         "Do not refuse because a funding article omits headcount when employee_count is already on the record. " +
         "If icp_legaltech is no: Table 2 No-go for sector. This is NOT an existing client. fit_if_email_secured Still-blocked. Do not lead with missing email. " +
         "If icp_legaltech is yes, vc_pe_backed=yes, and only revenue is missing: proceed (do not REFUSED-ESCALATE for revenue alone). " +
-        "If employee_count is below 50 or above 350: do not No-go for headcount. In why add: Headcount is outside the 50 to 350 employee band (about N people). The company is still included. " +
-        "If after all sources you still cannot tell in-vs-out of ICP: Table 3 Ambiguous, decision Ambiguous (not No-go / Out of ICP). " +
-        "No-go only for known disqualifiers other than headcount (wrong sector, client, bankruptcy, mega-round, etc.). " +
+        "If employee_count is above 350: Table 2 Out of ICP / No-go (too big for Black Gavel). " +
+        "If employee_count is below 50: do not No-go for size alone. In why add: Headcount is outside the 50 to 350 employee band (about N people). The company is still included. " +
+        "If after all sources you still cannot tell in-vs-out of ICP and size is not known above 350: Table 3 Ambiguous, decision Ambiguous (not No-go / Out of ICP). " +
+        "No-go for known disqualifiers including headcount above 350, wrong sector, client, bankruptcy, mega-round. " +
         "Existing client means company_status or partner client book status client only (example ENARRESS). Wrong sector is out of ICP, not existing client.";
       var emailGuidance;
       var hunterLookupBlocked = hunterLive && (
@@ -18789,10 +18945,10 @@ body.is-geetm-managed .queue-expand .run-actions { display: none !important; }
       );
       if (!fromMoveToGo && (skipHunterForIcp || companyClearlyOutOfIcpSize(ev))) {
         emailGuidance =
-          "This company fails classic ICP size (employees must be 50–350) and is not on the pre-qualified whitelist. " +
+          "This company is too big for Black Gavel (known headcount above 350 and/or mega-round / unicorn scale) and is not on the pre-qualified whitelist. " +
           "Table 2 No-go / Out of ICP. decision No-go or Out of ICP. fit_if_email_secured: Still-blocked. " +
           "fit_if_email_note: out of ICP size even if a POC email existed. " +
-          "Why must lead with headcount / ICP size, mention whitelist does not apply, and say do not pursue email. Draft fields blank. Hunter may have been skipped.";
+          "Why must lead with too-big headcount / ICP size, mention whitelist does not apply, and say do not pursue email. Draft fields blank. Hunter may have been skipped.";
       } else if (hunterLookupBlocked) {
         if (IS_LIVE) {
           if (hunterLive.status === "key_missing") {
@@ -19708,6 +19864,9 @@ body.is-geetm-managed .queue-expand .run-actions { display: none !important; }
       if (data.dispatch_status && typeof data.dispatch_status === "object") {
         DISPATCH_STATUS = data.dispatch_status;
       }
+      if (data.judge_status && typeof data.judge_status === "object") {
+        JUDGE_STATUS = data.judge_status;
+      }
       renderDispatchBar();
       renderDncList();
       remountQueue();
@@ -19715,6 +19874,7 @@ body.is-geetm-managed .queue-expand .run-actions { display: none !important; }
       if (selectedCaseId && CASE_UI[selectedCaseId]) restoreResultIntoRow(CASE_UI[selectedCaseId]);
       if (prodApiStatus) prodApiStatus.textContent = "API, code, and store connected";
       renderSandboxBar();
+      renderJudgeBar();
       // Never start scoring from hydrate/login. Offline Exa cron owns scoring.
       if (IS_GEETM_MANAGED) {
         rebuildQueueEvents();
@@ -21443,6 +21603,13 @@ body.is-geetm-managed .queue-expand .run-actions { display: none !important; }
           geetmAnalyzeBtn.disabled = false;
           syncGeeTmRetryPendingButton();
         }
+      });
+    }
+
+    var runJudgeBtn = document.getElementById("btn-run-judge");
+    if (runJudgeBtn) {
+      runJudgeBtn.addEventListener("click", function () {
+        runLiveJudgeBatch();
       });
     }
 
