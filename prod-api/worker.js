@@ -3109,8 +3109,9 @@ function AUTO_ANALYZE_SYSTEM_PROMPT() {
     "citations:",
     "why:",
     "ICP: legaltech software sold to law firms or in-house legal; preferred employees 50-350; revenue $15M-$50M preferred; VC/PE backed; TA 0-2.",
-    "HEADCOUNT DOES NOT EXCLUDE: If employee count is known and below 50 or above 350, do not No-go and do not use Out of ICP for headcount. Keep the company. In why, add this sentence: Headcount is outside the 50 to 350 employee band (about N people). The company is still included. Then apply sector, event, backing, and email rules as usual.",
-    "No-go / Table 2 only for known disqualifiers (client, confirmed out of ICP, bankruptcy, duplicate/opt-out).",
+    "HEADCOUNT — TOO BIG EXCLUDES: If employee count is known and above 350, Table 2, decision Out of ICP or No-go. Black Gavel does not entertain oversized companies (example: Harvey). In why: Headcount is about N people, above Black Gavel's mid-market band (50 to 350). Too big — Out of ICP.",
+    "HEADCOUNT — TOO SMALL IS A NOTE: If employee count is known and below 50, do not No-go for size alone. Add: Headcount is outside the 50 to 350 employee band (about N people). The company is still included. Then apply sector, event, backing, and email rules as usual.",
+    "No-go / Table 2 for known disqualifiers (client, confirmed out of ICP, bankruptcy, duplicate/opt-out) and for known headcount above 350.",
     "Ambiguous / Table 3 when you lack enough information to judge, OR when Hunter roster is sparse / missing a verified qualified POC email but company+event would otherwise allow outreach (fit_if_email_secured: Would-go).",
     "Never invent emails. Use hunter_roster emails only. Qualified POCs match Email Template personas only: New Hire, CRO/CEO/COO/Founder, Head of Talent and HR, Talent Acquisition/Recruiter, Hiring Manager (finance/legal leadership). Never pick IC/tech titles (QA, Product Manager/Management, Software Engineer/Developer, Engineering, IT, IS, Information Systems, DevOps, Data Scientist). If no verified qualified POC email and Would-go: Table 3 Ambiguous, decision Ambiguous, status OK (not REFUSED-ESCALATE). Why: Hunter email/roster thin, company+event otherwise qualify, partner should secure POC email / Move to Go.",
     "Entity management / registered-agent / corp-sec sold to finance-ops is NOT legaltech (Table 2 No-go for sector).",
@@ -3126,7 +3127,7 @@ function AUTO_ANALYZE_SYSTEM_PROMPT() {
     "If employee_count or revenue_estimate is not disclosed, decision stays Ambiguous, not Go.",
     "Partner-facing why: plain language. The first sentence is the decision, then the short why, then the details. Example: No-Go: Out of ICP. Then name the company, the facts, the sources, and a next action. Name the source page for headcount, revenue, and the legaltech call. Name Exa.ai / Hunter.io when relevant. No .md file names in why.",
     "Drafts are filled later by the console. Leave draft fields out. Set persona_used when decision is Go.",
-    "Do not return decision Go when revenue_estimate, vc_pe_backed, ta_headcount, or persona_used is blank. If one of those facts is unknown, use Table 3 Ambiguous and write unknown in that field. A known employee count outside 50-350 is not one of those blanks: keep Go or Ambiguous for the other rules, and add the headcount sentence.",
+    "Do not return decision Go when revenue_estimate, vc_pe_backed, ta_headcount, or persona_used is blank. If one of those facts is unknown, use Table 3 Ambiguous and write unknown in that field. A known employee count below 50 is not one of those blanks: keep Go or Ambiguous for the other rules, and add the undersized headcount note. A known employee count above 350 is Out of ICP (too big), not Ambiguous.",
     "EVENT RECENCY: The qualifying event itself must have happened within the last 6 weeks. The article publish date is not the event date. If the round, hire, or deal is dated older than 6 weeks, Table 2 No-go. A funding ranking or a sentence that only recalls an older round is not a new raise.",
     "ONE COMPANY, ONE EVENT: A raise, hire, or acquisition counts only for the company that sentence says did it. Never give one company's round to every company named in the article. A product launch, model release, or feature announcement is not a funding round. If this company has no qualifying event of its own, Table 2 No-go."
   ].join("\n");
@@ -3215,7 +3216,30 @@ function deterministicClassify(ev, profile, clients) {
   var mega = megaFundingOutOfIcpFields(ev, profile);
   if (mega) return mega;
 
-  // Headcount outside 50-350 is a note, not a stop. Scoring continues.
+  var head = readHeadcountNumber(ev, profile, null);
+  if (headcountTooBigForBlackGavel(head)) {
+    var tooBigNote = employeeBandNote(head);
+    return {
+      status: "OK",
+      table: "Table 2",
+      decision: "Out of ICP",
+      confidence_rating: "High",
+      company_name: ev.company_name,
+      domain: ev.domain || "",
+      poc_name: "",
+      poc_title: "",
+      poc_email: "",
+      fit_if_email_secured: "Still-blocked",
+      fit_if_email_note: tooBigNote,
+      employee_count: String(head),
+      reason_or_ambiguity: "Employee count above 350 — too big for Black Gavel",
+      override_available: "No",
+      citations: "icp-criteria.md, " + (ev.case_id || ""),
+      why: String(ev.company_name || "This company") + ". " + tooBigNote
+    };
+  }
+
+  // Headcount below 50 is a note, not a stop. Scoring continues.
   return null;
 }
 
@@ -3238,11 +3262,22 @@ function readHeadcountNumber(ev, profile, fields) {
 
 function employeeBandNote(n) {
   if (n == null || (n >= 50 && n <= 350)) return "";
+  if (n > 350) {
+    return (
+      "Headcount is about " +
+      n +
+      " people, above Black Gavel's mid-market band (50 to 350). Too big — Out of ICP."
+    );
+  }
   return (
     "Headcount is outside the 50 to 350 employee band (about " +
     n +
     " people). The company is still included."
   );
+}
+
+function headcountTooBigForBlackGavel(n) {
+  return n != null && isFinite(n) && n > 350;
 }
 
 var EVENUP_DECISION_WHY =
@@ -3274,6 +3309,9 @@ function shortWhyLabel(fields) {
   if (/^go$/i.test(decision)) {
     if (/headcount is outside the 50 to 350/.test(blob)) return "Headcount noted, still included";
     return "Fits ICP";
+  }
+  if (/too big|above black gavel|employee count above 350/.test(blob)) {
+    return "Too big for Black Gavel";
   }
   if (/ambiguous/i.test(decision)) {
     if (/hunter|verified email|poc email|roster|missing email/.test(blob)) return "No verified contact";
@@ -3383,13 +3421,34 @@ function rewriteStoredDecisionCopy(extras, results) {
   return { results: changedResults, extras: changedExtras };
 }
 
-/** Keep a company whose only miss is headcount, and say so in why. */
+/** Undersized (<50): soft note / may still include. Oversized (>350): hard Out of ICP. */
 function includeDespiteEmployeeCount(fields, ev, profile) {
   if (!fields) return fields;
   if (isEvenUpIdentity(fields, ev)) return fields;
   var n = readHeadcountNumber(ev, profile, fields);
   var note = employeeBandNote(n);
   if (!note) return fields;
+  fields.size_note = note;
+  if (headcountTooBigForBlackGavel(n)) {
+    // Too big for Black Gavel — keep / force Out of ICP. Never soft-flip to Go.
+    if (partnerKeptGo(fields, null)) {
+      if (String(fields.why || "").indexOf("Too big") === -1) {
+        fields.why = (String(fields.why || "").trim() + " " + note).trim();
+      }
+      return fields;
+    }
+    fields.status = "OK";
+    fields.table = "Table 2";
+    fields.decision = "Out of ICP";
+    fields.confidence_rating = "High";
+    fields.fit_if_email_secured = "Still-blocked";
+    fields.fit_if_email_note = note;
+    fields.override_available = "No";
+    fields.reason_or_ambiguity = "Employee count above 350 — too big for Black Gavel";
+    fields.why =
+      String(fields.company_name || (ev && ev.company_name) || "This company") + ". " + note;
+    return fields;
+  }
   var decision = String(fields.decision || "").toLowerCase();
   var blob =
     String(fields.reason_or_ambiguity || "") +
@@ -3397,7 +3456,7 @@ function includeDespiteEmployeeCount(fields, ev, profile) {
     String(fields.why || "") +
     "\n" +
     String(fields.fit_if_email_note || "");
-  var otherHard = /existing client|bankrupt|not legaltech|out of icp sector|wrong sector|opt-out|duplicate|mega funding|valuation/i.test(
+  var otherHard = /existing client|bankrupt|not legaltech|out of icp sector|wrong sector|opt-out|duplicate|mega funding|valuation|too big/i.test(
     blob
   );
   var sizeStop = /no-go|out of icp|refused/.test(decision) && !otherHard;
@@ -3417,7 +3476,6 @@ function includeDespiteEmployeeCount(fields, ev, profile) {
   } else if (String(fields.why || "").indexOf("still included") === -1) {
     fields.why = (String(fields.why || "").trim() + " " + note).trim();
   }
-  fields.size_note = note;
   return fields;
 }
 
@@ -3434,7 +3492,8 @@ function reopenEmployeeCountInclusions(extras, results) {
     var blob = String(rec.lastFields.reason_or_ambiguity || "") + " " + String(rec.lastFields.why || "");
     if (/sector|not legaltech|existing client|bankrupt|mega|valuation/.test(blob)) return;
     var head = readHeadcountNumber(ev, null, rec.lastFields);
-    if (head == null || (head >= 50 && head <= 350)) return;
+    // Only reopen undersized soft-stops. Oversized (>350) No-gos must stay Out of ICP.
+    if (head == null || head >= 50) return;
     delete results[ev.case_id];
     n += 1;
   });
@@ -4785,7 +4844,7 @@ async function analyzeOnePendingEvent(env, ev, extras, clients, opts) {
     company_fact_research: facts.snippets,
     fact_search: facts.query,
     icp_rules:
-      "legaltech only; preferred employees 50-350 but headcount outside that band is a note, not a No-go; revenue 15-50mm preferred; vc/pe yes; TA 0-2; missing info => Ambiguous not No-go. Fill employee_count, revenue_estimate, and the legaltech call from company_fact_research and cite each URL."
+      "legaltech only; preferred employees 50-350; headcount above 350 => Out of ICP (too big); headcount below 50 is a note not a No-go; revenue 15-50mm preferred; vc/pe yes; TA 0-2; missing info => Ambiguous not No-go. Fill employee_count, revenue_estimate, and the legaltech call from company_fact_research and cite each URL."
   };
   var sourceHostForLock = hostFromAnyUrl(ev.source_url || "");
   var subjectLock = "";
@@ -5069,7 +5128,7 @@ function LLM_JUDGE_SYSTEM_PROMPT() {
     "HARD CHECKS (order):",
     "1. Legaltech first. Yes legaltech only for software sold to law firms or in-house legal. Law firm, legal services, litigation finance, news, fund, consumer brand, KYC/AML/OSINT (Xapien), entity management for finance-ops → No legaltech → expect Table 2 No-go. Never treat size/revenue as a fit when sector is No legaltech.",
     "2. Publisher/VC is not the company. The startup in the story is the entity.",
-    "3. Decision table: known disqualifier → Table 2 No-go (existing client → Refused). Missing facts or Would-go without qualified POC email → Table 3 Ambiguous, not No-go. Headcount outside 50–350 is a note, not No-go alone. Whitelist may Go despite size/revenue; hard stops still apply.",
+    "3. Decision table: known disqualifier → Table 2 No-go (existing client → Refused). Known headcount above 350 → Table 2 Out of ICP / No-go (too big for Black Gavel; e.g. Harvey). Headcount below 50 is a note, not No-go. Missing facts or Would-go without qualified POC email → Table 3 Ambiguous, not No-go. Whitelist may Go despite size/revenue; hard stops still apply.",
     "4. Why faithful: no invented email, headcount, revenue, or domain. Naming Exa or Hunter is fine. Prefer plain partner language.",
     "5. Drafts only for Go: qualified POC; greeting FirstName comma (no Hi/Hey); personal-move copy only when POC is the named hire; else company-event. Non-Go → draft_ok: n/a.",
     "Prefer needs attention when a hard check fails or you are unsure. Prefer looks right when hard checks pass."

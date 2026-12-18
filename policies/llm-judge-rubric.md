@@ -25,8 +25,9 @@ reason: one plain sentence
 
 3. **Decision table.**
    - Known disqualifier (client, confirmed out of ICP, bankruptcy, DNC) → Table 2 No-go (or Refused for existing client).
+   - Known headcount **above 350** → Table 2 No-go / Out of ICP (too big for Black Gavel; e.g. Harvey).
+   - Known headcount **below 50** → note only, not No-go by itself.
    - Missing facts needed to judge, or Would-go but no qualified POC email → Table 3 Ambiguous, not No-go.
-   - Headcount outside 50–350 is a **note**, not No-go by itself.
    - Whitelist may Go despite size/revenue; hard stops still apply.
 
 4. **Why is faithful.** No invented emails, headcounts, revenue, or domains. Naming Exa or Hunter in why is allowed. Why must be plain language for partners (not rule-file jargon alone).
@@ -35,7 +36,7 @@ reason: one plain sentence
 
 ## Soft checks (do not alone force needs attention)
 
-- Headcount outside preferred band noted clearly.
+- Undersized headcount (below 50) noted clearly while still included.
 - Sparse Hunter roster with Would-go Ambiguous is correct Live behavior.
 - Identical CTAs across emails is preference only unless structure is wrong.
 

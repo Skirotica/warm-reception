@@ -7,7 +7,7 @@ These files describe synthetic practice cases and the Black Gavel voice. They ar
 | File | What it decides |
 |---|---|
 | `agent-rules.md` | Hard stops: no send without approval, no invented emails, client stop, entity collisions, CTA and persona rules. |
-| `icp-criteria.md` | Who is in range: legaltech, 50 to 350 people, $15M to $50M, VC or PE backed, small talent team. Missing facts stay Ambiguous. Known disqualifiers are No-go. |
+| `icp-criteria.md` | Who is in range: legaltech, 50 to 350 people, $15M to $50M, VC or PE backed, small talent team. Above 350 employees is Out of ICP (too big). Below 50 is a note. Missing facts stay Ambiguous. Known disqualifiers are No-go. |
 | `signal-taxonomy.md` | Which news counts (hire, funding, partnership, merger, acquisition, IPO) and which news stops the case. |
 | `confidence-rubric.md` | High, Medium, Low, Ambiguous, and Out of ICP, and which table each one maps to. |
 | `campaign-routing.md` | Which persona sheet matches the contact's title and the event. |
